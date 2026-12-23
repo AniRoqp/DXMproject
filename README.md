@@ -1,7 +1,8 @@
 <div align="center">
   <img src="assets/logo.png" alt="RustBlox Logo" width="96" height="96" />
   <h1>RustBlox</h1>
-  <p><strong>A fast, lightweight, open-source Windows launcher for Roblox written in Rust.</strong></p>
+  <p><strong>A fast, lightweight, open-source Roblox launcher written in Rust.</strong></p>
+  <p><sub>Windows Legacy (v0.2.0) available now · Linux version coming soon</sub></p>
 
   <p>
     <a href="https://github.com/gothssmy-design/rustblox/releases/latest">
@@ -15,14 +16,38 @@
     </a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20egui-ea580c?style=flat-square" alt="Rust + egui" />
+    <img src="https://img.shields.io/badge/Status-Windows%20Legacy-f59e0b?style=flat-square" alt="Status: Windows Legacy" />
+    <img src="https://img.shields.io/badge/Linux-Coming%20Soon-2563eb?style=flat-square" alt="Linux: Coming Soon" />
   </p>
 
   <p>
-    <a href="https://github.com/gothssmy-design/rustblox/releases/latest"><strong>Download Latest Release (<code>rustblox.exe</code>)</strong></a>
+    <a href="https://github.com/gothssmy-design/rustblox/releases/latest"><strong>Download Windows Legacy (v0.2.0, <code>rustblox.exe</code>)</strong></a>
+    ·
+    <a href="https://rustblox.org">rustblox.org</a>
     ·
     <a href="https://github.com/gothssmy-design/rustblox/issues">Report a Bug</a>
   </p>
 </div>
+
+---
+
+> [!WARNING]
+> ### ⚠️ RustBlox v0.2.0 for Windows is now Legacy and no longer updated
+> **Development is moving to Linux.** The Linux version is in development on the new **RustBlox Engine Runtime**, a translation layer for Linux compatibility, and it is **coming soon**.
+>
+> The current Windows release (`v0.2.0`) stays available to download, fork, and contribute to through pull requests. A new **bootstrapper-style Windows launcher** is planned for the future.
+
+---
+
+## Project Status
+
+| Platform | Status | Notes |
+| --- | --- | --- |
+| **Windows** | 🟡 **Legacy (v0.2.0)** | Available to download. No longer updated by the maintainers, but open to forks and pull requests. A new bootstrapper-style Windows launcher is planned. |
+| **Linux** | 🟠 **Coming soon** | In development on the new **RustBlox Engine Runtime**, a translation layer for Linux compatibility. This is where RustBlox updates are moving. |
+| **macOS** | ⚪ **Planned** | Not released yet. |
+
+More info on the website: [Home](https://rustblox.org) · [Windows Legacy](https://rustblox.org/windows.html) · [Linux (coming soon)](https://rustblox.org/linux.html)
 
 ---
 
@@ -45,6 +70,8 @@ Measured side-by-side on Windows (`RustBlox v0.2.0` vs official `RobloxPlayerBet
 
 ## Features
 
+These features are in the **Windows Legacy v0.2.0** release:
+
 - **Quick Login & Encrypted Sessions:** Never asks for or stores your password. Sign in with Roblox's official Quick Login code or QR approved on `roblox.com`. Active sessions (`session.dat`) and saved multi-account profiles (`accounts.dat`) are encrypted locally with **Windows DPAPI** and tied to your Windows user account.
 - **Native Hardware-Accelerated UI:** Rendered directly in Rust via `eframe` + `egui` (`0.37`) — no WebView, Chromium, or Electron overhead — with smooth animations, hover WebM/VP8 game video previews, and a 3D avatar preview.
 - **Game Discovery & Server Browser:** Browse Home, Charts, Search, Recent games, Favorites, Game Passes, and live public servers.
@@ -60,13 +87,17 @@ Measured side-by-side on Windows (`RustBlox v0.2.0` vs official `RobloxPlayerBet
 
 ---
 
-## Getting Started
+## Getting Started (Windows Legacy)
 
 1. Make sure the official **Roblox Player** is installed once from [roblox.com](https://www.roblox.com).
-2. Download the single `rustblox.exe` from [**Releases**](https://github.com/gothssmy-design/rustblox/releases/latest) (no installer or extra folders needed — put it on your Desktop or anywhere writable).
+2. Download the single `rustblox.exe` from [**Releases**](https://github.com/gothssmy-design/rustblox/releases/latest) or the [**Windows Legacy page**](https://rustblox.org/windows.html) (no installer or extra folders needed — put it on your Desktop or anywhere writable).
 3. Run `rustblox.exe` and sign in using **Roblox Quick Login**.
 
 > All settings, themes, FastFlags, and encrypted sessions are stored in `%LOCALAPPDATA%\rustblox`, so replacing or updating `rustblox.exe` keeps your data intact.
+
+### Linux
+
+The Linux version is **in development and not released yet**. It will run on the **RustBlox Engine Runtime**, a translation layer for Linux compatibility, and it is where RustBlox updates are moving. Follow progress on [GitHub](https://github.com/gothssmy-design/rustblox) or the [Linux page](https://rustblox.org/linux.html).
 
 ---
 
@@ -74,6 +105,12 @@ Measured side-by-side on Windows (`RustBlox v0.2.0` vs official `RobloxPlayerBet
 
 **Is RustBlox free?**
 Yes, RustBlox is 100% free and open source under GPL-3.0.
+
+**Is the Windows version still updated?**
+No. `v0.2.0` is now **RustBlox Windows Legacy**. It stays available to download and use, but it won't get any more updates from us. You can fork it, commit changes, and send pull requests. A new **bootstrapper-style Windows launcher** is planned for the future.
+
+**Is there a Linux or macOS version?**
+Not yet. The **Linux version is in development** and not released. It will run on the **RustBlox Engine Runtime**, a translation layer for Linux compatibility, and it is where updates are moving. A **macOS version is planned**.
 
 **Does it need anything installed?**
 Windows 10 or Windows 11, plus the official Roblox Player installed once from `roblox.com`. RustBlox itself is a standalone `rustblox.exe` with no extra runtime or installer folders.
