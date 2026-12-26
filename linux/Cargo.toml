@@ -1,0 +1,11 @@
+[package]
+name = "rustblox-launcher"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+zip = "2.2"
+image = { version = "0.25", features = ["png"] }
+ureq = "2.10"

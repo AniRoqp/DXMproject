@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="RustBlox Logo" width="96" height="96" />
   <h1>RustBlox</h1>
   <p><strong>A fast, lightweight, open-source Roblox launcher written in Rust.</strong></p>
-  <p><sub>Windows Legacy (v0.2.0) available now · Linux version coming soon</sub></p>
+  <p><sub>Windows Legacy (v0.2.0) · Linux preview in development</sub></p>
 
   <p>
     <a href="https://github.com/gothssmy-design/rustblox/releases/latest">
@@ -17,7 +17,7 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20egui-ea580c?style=flat-square" alt="Rust + egui" />
     <img src="https://img.shields.io/badge/Status-Windows%20Legacy-f59e0b?style=flat-square" alt="Status: Windows Legacy" />
-    <img src="https://img.shields.io/badge/Linux-Coming%20Soon-2563eb?style=flat-square" alt="Linux: Coming Soon" />
+    <img src="https://img.shields.io/badge/Linux-Experimental-2563eb?style=flat-square" alt="Linux: Experimental" />
   </p>
 
   <p>
@@ -33,9 +33,9 @@
 
 > [!WARNING]
 > ### ⚠️ RustBlox v0.2.0 for Windows is now Legacy and no longer updated
-> **Development is moving to Linux.** The Linux version is in development on the new **RustBlox Engine Runtime**, a translation layer for Linux compatibility, and it is **coming soon**.
+> **Linux preview development is underway.** Its launcher source now lives in [`linux/`](linux/), alongside—not in place of—the Windows application.
 >
-> The current Windows release (`v0.2.0`) stays available to download, fork, and contribute to through pull requests. A new **bootstrapper-style Windows launcher** is planned for the future.
+> The Linux preview is experimental and is not a standalone release: it requires a separately installed Rustbucket engine and a Roblox Android package containing x86_64 native libraries. The current Windows release (`v0.2.0`) remains available and unchanged.
 
 ---
 
@@ -44,10 +44,10 @@
 | Platform | Status | Notes |
 | --- | --- | --- |
 | **Windows** | 🟡 **Legacy (v0.2.0)** | Available to download. No longer updated by the maintainers, but open to forks and pull requests. A new bootstrapper-style Windows launcher is planned. |
-| **Linux** | 🟠 **Coming soon** | In development on the new **RustBlox Engine Runtime**, a translation layer for Linux compatibility. This is where RustBlox updates are moving. |
+| **Linux** | 🟠 **Experimental preview** | Launcher source is in [`linux/`](linux/). Requires a separately installed Rustbucket engine and an x86_64 Android package; no standalone Linux release is provided yet. |
 | **macOS** | ⚪ **Planned** | Not released yet. |
 
-More info on the website: [Home](https://rustblox.org) · [Windows Legacy](https://rustblox.org/windows.html) · [Linux (coming soon)](https://rustblox.org/linux.html)
+More info: [Home](https://rustblox.org) · [Windows Legacy](https://rustblox.org/windows.html) · [Linux preview setup](linux/README.md)
 
 ---
 
@@ -97,7 +97,7 @@ These features are in the **Windows Legacy v0.2.0** release:
 
 ### Linux
 
-The Linux version is **in development and not released yet**. It will run on the **RustBlox Engine Runtime**, a translation layer for Linux compatibility, and it is where RustBlox updates are moving. Follow progress on [GitHub](https://github.com/gothssmy-design/rustblox) or the [Linux page](https://rustblox.org/linux.html).
+Linux is an **experimental preview**, separate from the Windows Legacy application. See [Linux setup and build instructions](linux/README.md). It requires a compatible `rustbucket-engine` installed at `~/.local/bin/rustbucket-engine` and a Roblox Android package containing `lib/x86_64/libroblox.so`; the engine and Roblox client are not bundled here.
 
 ---
 
@@ -110,7 +110,7 @@ Yes, RustBlox is 100% free and open source under GPL-3.0.
 No. `v0.2.0` is now **RustBlox Windows Legacy**. It stays available to download and use, but it won't get any more updates from us. You can fork it, commit changes, and send pull requests. A new **bootstrapper-style Windows launcher** is planned for the future.
 
 **Is there a Linux or macOS version?**
-Not yet. The **Linux version is in development** and not released. It will run on the **RustBlox Engine Runtime**, a translation layer for Linux compatibility, and it is where updates are moving. A **macOS version is planned**.
+The Linux launcher source is available as an **experimental preview** under [`linux/`](linux/), but it still requires a separately installed engine and x86_64 Roblox Android package. A **macOS version is planned**.
 
 **Does it need anything installed?**
 Windows 10 or Windows 11, plus the official Roblox Player installed once from `roblox.com`. RustBlox itself is a standalone `rustblox.exe` with no extra runtime or installer folders.
@@ -134,6 +134,17 @@ cargo build --release
 ```
 
 The standalone executable will be generated at `target\release\rustblox.exe`.
+
+### Linux preview launcher
+
+The separate Linux launcher project can be built from the repository root:
+
+```sh
+cargo build --release --manifest-path linux/Cargo.toml
+cargo test --manifest-path linux/Cargo.toml
+```
+
+See [Linux setup](linux/README.md) for the engine and package requirements. These commands do not alter or replace the Windows application.
 
 ---
 
