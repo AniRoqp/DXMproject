@@ -5,11 +5,11 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use serde_json::Value;
 
 use crate::types::{
-    AvatarAsset, AvatarScales, AvatarState, AvatarTab, BodyColors, FriendProfile, Game, GameExtra,
+    AvatarAsset, AvatarState, AvatarTab, FriendProfile, Game, GameExtra,
     GamePassItem, Msg, OmniHome, OutfitItem, PaletteColor, PlayerBadge, Profile,
     ResolvedGameLink, SavedSyncData, ServerItem, Sort, User, UserSearchPage,
 };
@@ -20,9 +20,65 @@ pub fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(15))
-            .user_agent("rustblox/0.1")
+            // Some networks silently drop a share of new connections. The system's own retry reuses
+            // the same port and backs off for 7 s or more; a fresh socket usually connects at once.
+            // ureq spends half of what is left on each address: 1 s, 0.5 s, 0.25 s, 0.125 s.
+            .timeout_connect(Duration::from_secs(2))
+            .resolver(|netloc: &str| {
+                let found: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+                Ok(connect_attempts(&found))
+            })
+            // ureq keeps one idle connection per host by default, so parallel requests would pay
+            // for a fresh TLS handshake almost every time.
+            .max_idle_connections(48)
+            .max_idle_connections_per_host(16)
+            .user_agent(concat!("dxmproject/", env!("CARGO_PKG_VERSION")))
             .build()
     })
+}
+
+/// Runs two blocking requests at once and returns both results.
+pub fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    thread::scope(|s| {
+        let b = s.spawn(b);
+        let a = a();
+        (a, b.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    })
+}
+
+/// Maps `items` on up to `width` threads, keeping order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], width: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() <= 1 || width <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = thread::scope(|s| {
+        let handles: Vec<_> = (0..width.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    while let Some((i, item)) = {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        items.get(i).map(|item| (i, item))
+                    } {
+                        mine.push((i, f(item)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Every address once, then again until there are at least four tries.
+fn connect_attempts(found: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> {
+    found.iter().copied().cycle().take(if found.is_empty() { 0 } else { found.len().max(4) }).collect()
 }
 
 pub fn get_json(url: &str) -> Result<Value, String> {
@@ -89,6 +145,13 @@ pub fn parse_ureq_err(err: ureq::Error) -> String {
     }
 }
 
+/// Last CSRF token per session, keyed by a hash of the cookie. Roblox keeps a token valid for
+/// minutes; without this every POST is sent twice, once just to be refused with a token.
+fn csrf_cache() -> &'static Mutex<Option<(u64, String)>> {
+    static CACHE: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 pub fn send_csrf(
     method: &str,
     url: &str,
@@ -96,10 +159,18 @@ pub fn send_csrf(
     cookie: Option<&str>,
     referer: Option<&str>,
 ) -> Result<ureq::Response, String> {
-    match build_json_req(method, url, cookie, referer, None).send_json(body.clone()) {
+    let session = crate::images::fnv1a(cookie.unwrap_or(""), 0);
+    let known = csrf_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().filter(|(s, _)| *s == session).map(|(_, t)| t.clone()));
+    match build_json_req(method, url, cookie, referer, known.as_deref()).send_json(body.clone()) {
         Ok(resp) => Ok(resp),
         Err(ureq::Error::Status(403, resp)) => {
             if let Some(token) = resp.header("x-csrf-token").map(str::to_string) {
+                if let Ok(mut c) = csrf_cache().lock() {
+                    *c = Some((session, token.clone()));
+                }
                 build_json_req(method, url, cookie, referer, Some(&token))
                     .send_json(body)
                     .map_err(parse_ureq_err)
@@ -118,6 +189,31 @@ pub fn post_csrf(
     referer: Option<&str>,
 ) -> Result<ureq::Response, String> {
     send_csrf("POST", url, body, cookie, referer)
+}
+
+/// Like `post_csrf`, as another program and with the status code of a refusal.
+pub fn post_csrf_as(url: &str, body: Value, cookie: &str, program: &str) -> Result<ureq::Response, (u16, String)> {
+    let session = crate::images::fnv1a(cookie, 0);
+    let known = csrf_cache().lock().ok().and_then(|c| c.clone()).filter(|(s, _)| *s == session).map(|(_, t)| t);
+    let send = |token: Option<&str>| {
+        build_json_req("POST", url, Some(cookie), None, token).set("User-Agent", program).send_json(body.clone())
+    };
+    let first = match send(known.as_deref()) {
+        Err(ureq::Error::Status(403, resp)) => match resp.header("x-csrf-token").map(str::to_owned) {
+            Some(token) => {
+                if let Ok(mut c) = csrf_cache().lock() {
+                    *c = Some((session, token.clone()));
+                }
+                send(Some(&token))
+            }
+            None => Err(ureq::Error::Status(403, resp)),
+        },
+        other => other,
+    };
+    first.map_err(|e| {
+        let code = if let ureq::Error::Status(code, _) = &e { *code } else { 0 };
+        (code, parse_ureq_err(e))
+    })
 }
 
 pub fn patch_csrf(
@@ -235,7 +331,24 @@ pub fn val_u64(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
 }
 
+/// The home feed and the "Continue" list come from the same large response, and both are wanted at
+/// startup. Whoever asks second waits for the first answer instead of downloading it again.
 pub fn fetch_omni_home(sid: &str, cookie: &str) -> Result<OmniHome, String> {
+    const FRESH: Duration = Duration::from_secs(8);
+    static LAST: Mutex<Option<(u64, std::time::Instant, OmniHome)>> = Mutex::new(None);
+    let session = crate::images::fnv1a(cookie, 0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, at, home)) = last.as_ref() {
+        if *s == session && at.elapsed() < FRESH {
+            return Ok(home.clone());
+        }
+    }
+    let home = request_omni_home(sid, cookie)?;
+    *last = Some((session, std::time::Instant::now(), home.clone()));
+    Ok(home)
+}
+
+fn request_omni_home(sid: &str, cookie: &str) -> Result<OmniHome, String> {
     let body = serde_json::json!({
         "pageType": "Home",
         "sessionId": sid,
@@ -291,94 +404,75 @@ pub fn fetch_omni_home(sid: &str, cookie: &str) -> Result<OmniHome, String> {
     })
 }
 
-pub fn fetch_sorts(sid: &str, cookie: Option<&str>) -> Result<Vec<Sort>, String> {
-    let mut out = Vec::new();
-    let mut token = String::new();
-    let mut explore_err = None;
-    for page in 0..3 {
-        let mut url = format!(
-            "https://apis.roblox.com/explore-api/v1/get-sorts?sessionId={sid}&device=computer&country=all"
-        );
-        if !token.is_empty() {
-            url.push_str(&format!("&sortsPageToken={}", enc(&token)));
-        }
-        let v = match auth_get_json(&url, cookie) {
-            Ok(v) => v,
-            Err(e) if page == 0 => {
-                explore_err = Some(e);
-                break;
-            }
-            Err(_) => break,
-        };
-        for s in v["sorts"].as_array().into_iter().flatten() {
-            if s["contentType"].as_str() != Some("Games") {
-                continue;
-            }
-            let games: Vec<Game> = s["games"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(game_from_explore)
-                .collect();
-            let title = str_of(&s["sortDisplayName"]);
-            if !games.is_empty()
-                && !out
-                    .iter()
-                    .any(|x: &Sort| x.title.eq_ignore_ascii_case(&title))
-            {
-                out.push(Sort { title, games });
-            }
-        }
-        token = str_of(&v["nextSortsPageToken"]);
-        if token.is_empty() {
-            break;
-        }
+fn push_sort(out: &mut Vec<Sort>, title: String, games: Vec<Game>) {
+    if !games.is_empty() && !out.iter().any(|x| x.title.eq_ignore_ascii_case(&title)) {
+        out.push(Sort { title, games });
     }
+}
 
-    if let Some(c) = cookie {
-        if let Ok(omni) = fetch_omni_home(sid, c) {
-            let mut extra_topics = Vec::new();
-            let mut needed_ids = Vec::new();
-            let mut seen_ids = HashSet::new();
-            for (title, unis) in omni.topics {
-                if out
-                    .iter()
-                    .any(|x: &Sort| x.title.eq_ignore_ascii_case(&title))
-                    || extra_topics
-                        .iter()
-                        .any(|(t, _): &(String, Vec<u64>)| t.eq_ignore_ascii_case(&title))
-                {
+/// Loads the discovery rows. `early` gets the first page as soon as it arrives, so there is
+/// something to show while the rest is still on its way.
+pub fn fetch_sorts(
+    sid: &str,
+    cookie: Option<&str>,
+    early: impl FnOnce(Vec<Sort>) + Send,
+) -> Result<Vec<Sort>, String> {
+    let explore = || {
+        let mut out = Vec::new();
+        let mut token = String::new();
+        let mut early = Some(early);
+        for page in 0..3 {
+            let mut url = format!(
+                "https://apis.roblox.com/explore-api/v1/get-sorts?sessionId={sid}&device=computer&country=all"
+            );
+            if !token.is_empty() {
+                url.push_str(&format!("&sortsPageToken={}", enc(&token)));
+            }
+            let v = match auth_get_json(&url, cookie) {
+                Ok(v) => v,
+                Err(e) if page == 0 => return (out, Some(e)),
+                Err(_) => break,
+            };
+            for s in v["sorts"].as_array().into_iter().flatten() {
+                if s["contentType"].as_str() != Some("Games") {
                     continue;
                 }
-                for &uid in &unis {
-                    if seen_ids.insert(uid) {
-                        needed_ids.push(uid);
-                    }
-                }
-                extra_topics.push((title, unis));
+                let games = s["games"].as_array().into_iter().flatten().filter_map(game_from_explore).collect();
+                push_sort(&mut out, str_of(&s["sortDisplayName"]), games);
             }
-            if !needed_ids.is_empty() {
-                let by_uid: HashMap<u64, Game> = games_by_universe(&needed_ids)
-                    .into_iter()
-                    .map(|g| (g.universe_id, g))
-                    .collect();
-                for (title, unis) in extra_topics {
-                    let games: Vec<Game> =
-                        unis.into_iter().filter_map(|u| by_uid.get(&u).cloned()).collect();
-                    if !games.is_empty() {
-                        out.push(Sort { title, games });
-                    }
-                }
+            if let Some(early) = early.take().filter(|_| !out.is_empty()) {
+                early(out.clone());
+            }
+            token = str_of(&v["nextSortsPageToken"]);
+            if token.is_empty() {
+                break;
             }
         }
-    }
+        (out, None)
+    };
+    let personal = || -> Vec<(String, Vec<Game>)> {
+        let Some(omni) = cookie.and_then(|c| fetch_omni_home(sid, c).ok()) else {
+            return Vec::new();
+        };
+        let ids: Vec<u64> = omni.topics.iter().flat_map(|(_, unis)| unis.iter().copied()).collect();
+        let by_uid: HashMap<u64, Game> = games_by_universe(&ids)
+            .into_iter()
+            .map(|g| (g.universe_id, g))
+            .collect();
+        omni.topics
+            .into_iter()
+            .map(|(title, unis)| (title, unis.iter().filter_map(|u| by_uid.get(u).cloned()).collect()))
+            .collect()
+    };
 
-    if out.is_empty() {
-        if let Some(e) = explore_err {
-            return Err(e);
-        }
+    let ((mut out, explore_err), extra) = both(explore, personal);
+    for (title, games) in extra {
+        push_sort(&mut out, title, games);
     }
-    Ok(out)
+    match explore_err {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
+    }
 }
 
 pub fn search_games(q: &str, sid: &str) -> Result<Vec<Game>, String> {
@@ -430,41 +524,42 @@ pub fn games_by_universe(ids: &[u64]) -> Vec<Game> {
             unique.push(id);
         }
     }
-    let mut by_id: HashMap<u64, Game> = HashMap::new();
-    for chunk in unique.chunks(50) {
+    let chunks: Vec<&[u64]> = unique.chunks(50).collect();
+    let parts = par_map(&chunks, 4, |chunk| {
         let list = join(chunk);
-        if let Ok(v) = get_json(&format!("https://games.roblox.com/v1/games?universeIds={list}")) {
-            for g in v["data"].as_array().into_iter().flatten() {
-                let Some(id) = g["id"].as_u64() else { continue };
-                let place_id = g["rootPlaceId"].as_u64().unwrap_or(0);
-                remember_place_universe(place_id, id);
-                by_id.insert(
-                    id,
-                    Game {
-                        universe_id: id,
-                        place_id,
-                        name: str_of(&g["name"]),
-                        creator: str_of(&g["creator"]["name"]),
-                        creator_verified: g["creator"]["hasVerifiedBadge"].as_bool().unwrap_or(false),
-                        playing: g["playing"].as_u64().unwrap_or(0),
-                        up: 0,
-                        down: 0,
-                        description: str_of(&g["description"]),
-                    },
-                );
+        let (info, votes) = both(
+            || get_json(&format!("https://games.roblox.com/v1/games?universeIds={list}")),
+            || get_json(&format!("https://games.roblox.com/v1/games/votes?universeIds={list}")),
+        );
+        let mut games: HashMap<u64, Game> = HashMap::new();
+        for g in info.iter().flat_map(|v| v["data"].as_array()).flatten() {
+            let Some(id) = g["id"].as_u64() else { continue };
+            let place_id = g["rootPlaceId"].as_u64().unwrap_or(0);
+            remember_place_universe(place_id, id);
+            games.insert(
+                id,
+                Game {
+                    universe_id: id,
+                    place_id,
+                    name: str_of(&g["name"]),
+                    creator: str_of(&g["creator"]["name"]),
+                    creator_verified: g["creator"]["hasVerifiedBadge"].as_bool().unwrap_or(false),
+                    playing: g["playing"].as_u64().unwrap_or(0),
+                    up: 0,
+                    down: 0,
+                    description: str_of(&g["description"]),
+                },
+            );
+        }
+        for x in votes.iter().flat_map(|v| v["data"].as_array()).flatten() {
+            if let Some(game) = x["id"].as_u64().and_then(|id| games.get_mut(&id)) {
+                game.up = x["upVotes"].as_u64().unwrap_or(0);
+                game.down = x["downVotes"].as_u64().unwrap_or(0);
             }
         }
-        if let Ok(v) = get_json(&format!(
-            "https://games.roblox.com/v1/games/votes?universeIds={list}"
-        )) {
-            for x in v["data"].as_array().into_iter().flatten() {
-                if let Some(game) = x["id"].as_u64().and_then(|id| by_id.get_mut(&id)) {
-                    game.up = x["upVotes"].as_u64().unwrap_or(0);
-                    game.down = x["downVotes"].as_u64().unwrap_or(0);
-                }
-            }
-        }
-    }
+        games
+    });
+    let by_id: HashMap<u64, Game> = parts.into_iter().flatten().collect();
     ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
 }
 
@@ -485,8 +580,11 @@ pub fn universe_of_place(place: u64) -> Option<u64> {
 }
 
 pub fn games_by_places(places: &[u64]) -> Vec<Game> {
-    let unis: Vec<u64> = places.iter().filter_map(|p| universe_of_place(*p)).collect();
-    games_by_universe(&unis)
+    games_by_universe(&universes_of_places(places))
+}
+
+pub fn universes_of_places(places: &[u64]) -> Vec<u64> {
+    par_map(places, 8, |p| universe_of_place(*p)).into_iter().flatten().collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -807,7 +905,7 @@ pub fn resolve_game_and_icon_by_place(place_id: u64) -> Option<(Game, Option<Str
     }
     let game = games_by_places(&[place_id]).into_iter().next()?;
     let icon_url = get_json(&format!(
-        "https://thumbnails.roblox.com/v1/games/icons?universeIds={}&returnPolicy=PlaceHolder&size=256x256&format=Png&isCircular=false",
+        "https://thumbnails.roblox.com/v1/games/icons?universeIds={}&returnPolicy=PlaceHolder&size=256x256&format=Webp&isCircular=false",
         game.universe_id
     ))
     .ok()
@@ -848,35 +946,25 @@ pub fn fetch_saved_synced(
     local_recent_places: Vec<u64>,
     local_fav_places: Vec<u64>,
 ) -> SavedSyncData {
-    let uid = uid_opt.or_else(|| {
-        auth_get_json("https://users.roblox.com/v1/users/authenticated", Some(cookie))
-            .ok()
-            .and_then(|v| v["id"].as_u64())
-    });
+    let (omni_continue, remote_fav_unis) = both(
+        || fetch_omni_home(&new_session_id(), cookie).ok().and_then(|o| o.continue_unis),
+        || {
+            let uid = uid_opt.or_else(|| {
+                auth_get_json("https://users.roblox.com/v1/users/authenticated", Some(cookie))
+                    .ok()
+                    .and_then(|v| v["id"].as_u64())
+            });
+            uid.and_then(|id| fetch_user_favorite_games(id, cookie).ok())
+        },
+    );
 
-    let omni_continue = fetch_omni_home(&new_session_id(), cookie)
-        .ok()
-        .and_then(|o| o.continue_unis);
-    let remote_fav_unis = uid.and_then(|id| fetch_user_favorite_games(id, cookie).ok());
-
-    let local_recent_unis: Vec<u64> = if omni_continue.as_ref().is_some_and(|v| !v.is_empty()) {
-        local_recent_places
-            .iter()
-            .take(8)
-            .filter_map(|p| universe_of_place(*p))
-            .collect()
-    } else {
-        local_recent_places
-            .iter()
-            .filter_map(|p| universe_of_place(*p))
-            .collect()
-    };
+    let have_remote = omni_continue.as_ref().is_some_and(|v| !v.is_empty());
+    let wanted = if have_remote { 8 } else { local_recent_places.len() };
+    let local_recent_unis =
+        universes_of_places(&local_recent_places[..wanted.min(local_recent_places.len())]);
 
     let local_fav_unis: Vec<u64> = if remote_fav_unis.is_none() {
-        local_fav_places
-            .iter()
-            .filter_map(|p| universe_of_place(*p))
-            .collect()
+        universes_of_places(&local_fav_places)
     } else {
         Vec::new()
     };
@@ -961,10 +1049,45 @@ pub fn fetch_game_extra(universe_id: u64, cookie: Option<&str>) -> GameExtra {
         servers_loaded: false,
     };
 
-    if let Ok(v) = auth_get_json(
-        &format!("https://games.roblox.com/v1/games?universeIds={universe_id}"),
-        cookie,
-    ) {
+    let info_req = || {
+        auth_get_json(
+            &format!("https://games.roblox.com/v1/games?universeIds={universe_id}"),
+            cookie,
+        )
+    };
+    let age_req = || {
+        post_json(
+            "https://apis.roblox.com/experience-guidelines-api/experience-guidelines/get-age-recommendation",
+            serde_json::json!({ "universeId": universe_id }),
+        )
+    };
+    let voice_req = || {
+        cookie.and_then(|c| {
+            auth_get_json(
+                &format!("https://voice.roblox.com/v1/settings/universe/{universe_id}"),
+                Some(c),
+            )
+            .ok()
+        })
+    };
+    let vote_req = || {
+        cookie.and_then(|c| {
+            auth_get_json(
+                &format!("https://games.roblox.com/v1/games/{universe_id}/votes/user"),
+                Some(c),
+            )
+            .ok()
+        })
+    };
+    let media_req = || fetch_game_media(universe_id);
+    let (((info, age), (voice, my_vote)), (video, media)) = both(
+        || both(|| both(info_req, age_req), || both(voice_req, vote_req)),
+        media_req,
+    );
+    ex.preview_video_id = video;
+    ex.media = media;
+
+    if let Ok(v) = info {
         let g = &v["data"][0];
         if g.is_object() {
             ex.verified_creator = g["creator"]["hasVerifiedBadge"].as_bool().unwrap_or(false);
@@ -988,10 +1111,7 @@ pub fn fetch_game_extra(universe_id: u64, cookie: Option<&str>) -> GameExtra {
         }
     }
 
-    if let Ok(v) = post_json(
-        "https://apis.roblox.com/experience-guidelines-api/experience-guidelines/get-age-recommendation",
-        serde_json::json!({ "universeId": universe_id }),
-    ) {
+    if let Ok(v) = age {
         let age = &v["ageRecommendationDetails"]["summary"]["ageRecommendation"];
         let short = str_of(&age["displayNameWithHeaderShort"]);
         let name = str_of(&age["displayName"]);
@@ -1015,70 +1135,49 @@ pub fn fetch_game_extra(universe_id: u64, cookie: Option<&str>) -> GameExtra {
         ex.maturity_detail = descriptors.join(", ");
     }
 
-    if let Some(c) = cookie {
-        if let Ok(v) = auth_get_json(
-            &format!("https://voice.roblox.com/v1/settings/universe/{universe_id}"),
-            Some(c),
-        ) {
-            ex.voice_chat = v["isUniverseEnabledForVoice"].as_bool();
-            ex.camera = v["isUniverseEnabledForCamera"].as_bool();
-        }
-        if let Ok(v) = auth_get_json(
-            &format!("https://games.roblox.com/v1/games/{universe_id}/votes/user"),
-            Some(c),
-        ) {
-            ex.can_vote = v["canVote"].as_bool().unwrap_or(false);
-            ex.user_vote = v["userVote"].as_bool();
-        }
+    if let Some(v) = voice {
+        ex.voice_chat = v["isUniverseEnabledForVoice"].as_bool();
+        ex.camera = v["isUniverseEnabledForCamera"].as_bool();
     }
-
-    if let Ok(v) = get_json(&format!(
-        "https://games.roblox.com/v2/games/{universe_id}/media"
-    )) {
-        for m in v["data"].as_array().into_iter().flatten() {
-            if m["approved"].as_bool() != Some(false) {
-                let is_video = m["assetTypeId"].as_u64() == Some(86)
-                    || m["assetType"].as_str() == Some("GamePreviewVideo");
-                if is_video && ex.preview_video_id.is_none() {
-                    ex.preview_video_id = m["videoId"].as_u64().or_else(|| {
-                        m["videoId"].as_str().and_then(|s| s.parse::<u64>().ok())
-                    });
-                }
-            }
-        }
-        let img_ids: Vec<u64> = v["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| m["approved"].as_bool() != Some(false))
-            .filter_map(|m| m["imageId"].as_u64())
-            .take(8)
-            .collect();
-        if !img_ids.is_empty() {
-            if let Ok(t) = get_json(&format!(
-                "https://thumbnails.roblox.com/v1/assets?assetIds={}&size=768x432&format=Png&isCircular=false",
-                join(&img_ids)
-            )) {
-                let by_id: HashMap<u64, String> = t["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| {
-                        let id = d["targetId"].as_u64()?;
-                        let url = str_of(&d["imageUrl"]);
-                        (!url.is_empty()).then_some((id, url))
-                    })
-                    .collect();
-                for id in img_ids {
-                    if let Some(url) = by_id.get(&id) {
-                        ex.media.push(url.clone());
-                    }
-                }
-            }
-        }
+    if let Some(v) = my_vote {
+        ex.can_vote = v["canVote"].as_bool().unwrap_or(false);
+        ex.user_vote = v["userVote"].as_bool();
     }
-
     ex
+}
+
+/// Preview video id and screenshot URLs of a game.
+fn fetch_game_media(universe_id: u64) -> (Option<u64>, Vec<String>) {
+    let Ok(v) = get_json(&format!("https://games.roblox.com/v2/games/{universe_id}/media")) else {
+        return (None, Vec::new());
+    };
+    let approved: Vec<&Value> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["approved"].as_bool() != Some(false))
+        .collect();
+    let video = approved
+        .iter()
+        .filter(|m| {
+            m["assetTypeId"].as_u64() == Some(86) || m["assetType"].as_str() == Some("GamePreviewVideo")
+        })
+        .find_map(|m| val_u64(&m["videoId"]));
+    let ids: Vec<u64> = approved.iter().filter_map(|m| m["imageId"].as_u64()).take(8).collect();
+    if ids.is_empty() {
+        return (video, Vec::new());
+    }
+    let by_id: HashMap<u64, String> = get_json(&format!(
+        "https://thumbnails.roblox.com/v1/assets?assetIds={}&size=768x432&format=Png&isCircular=false",
+        join(&ids)
+    ))
+    .iter()
+    .flat_map(|t| t["data"].as_array())
+    .flatten()
+    .filter_map(|d| Some((d["targetId"].as_u64()?, str_of(&d["imageUrl"]))))
+    .filter(|(_, url)| !url.is_empty())
+    .collect();
+    (video, ids.iter().filter_map(|id| by_id.get(id).cloned()).collect())
 }
 
 pub fn fetch_game_preview_video_id(universe_id: u64) -> Option<u64> {
@@ -1192,9 +1291,10 @@ pub fn fetch_game_servers(
     place_id: u64,
     cursor: Option<&str>,
     cookie: Option<&str>,
+    hide_full: bool,
 ) -> Result<(Vec<ServerItem>, Option<String>), String> {
     let mut url = format!(
-        "https://games.roblox.com/v1/games/{place_id}/servers/Public?sortOrder=Desc&limit=25"
+        "https://games.roblox.com/v1/games/{place_id}/servers/Public?sortOrder=Desc&limit=100&excludeFullGames={hide_full}"
     );
     if let Some(c) = cursor.filter(|s| !s.is_empty()) {
         url.push_str("&cursor=");
@@ -1244,96 +1344,95 @@ pub fn favorite_game_api(universe_id: u64, is_fav: bool, cookie: &str) -> Result
     Ok(())
 }
 
-pub fn fetch_thumbs(ids: Vec<u64>) -> Msg {
-    let mut wide = HashMap::new();
-    let mut icon = HashMap::new();
-    for chunk in ids.chunks(50) {
-        let list = join(chunk);
-        if let Ok(v) = get_json(&format!(
-            "https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds={list}&countPerUniverse=1&defaults=true&size=768x432&format=Png&isCircular=false"
-        )) {
-            for d in v["data"].as_array().into_iter().flatten() {
-                if let (Some(id), Some(url)) = (
-                    d["universeId"].as_u64(),
-                    d["thumbnails"][0]["imageUrl"].as_str(),
-                ) {
-                    wide.insert(id, url.to_string());
-                }
-            }
-        }
-        if let Ok(v) = get_json(&format!(
-            "https://thumbnails.roblox.com/v1/games/icons?universeIds={list}&returnPolicy=PlaceHolder&size=256x256&format=Png&isCircular=false"
-        )) {
-            for d in v["data"].as_array().into_iter().flatten() {
-                if let (Some(id), Some(url)) = (d["targetId"].as_u64(), d["imageUrl"].as_str()) {
-                    icon.insert(id, url.to_string());
-                }
-            }
-        }
-    }
-    Msg::Thumbs { wide, icon }
+/// A failed batch would stay blank until the next sync, so give it one more go.
+fn get_json_twice(url: &str) -> Option<Value> {
+    get_json(url)
+        .or_else(|_| {
+            thread::sleep(Duration::from_millis(700));
+            get_json(url)
+        })
+        .ok()
+}
+
+/// How many games one thumbnail request may ask for.
+pub const THUMB_BATCH: usize = 50;
+
+pub fn fetch_wide_thumbs(ids: &[u64]) -> Msg {
+    let found = get_json_twice(&format!(
+        "https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds={}&countPerUniverse=1&defaults=true&size=480x270&format=Webp&isCircular=false",
+        join(ids)
+    ));
+    let wide = found.iter().flat_map(|v| v["data"].as_array()).flatten().filter_map(|d| {
+        Some((d["universeId"].as_u64()?, d["thumbnails"][0]["imageUrl"].as_str()?.to_owned()))
+    });
+    Msg::Thumbs { wide: wide.collect(), icon: HashMap::new() }
+}
+
+pub fn fetch_icon_thumbs(ids: &[u64]) -> Msg {
+    let found = get_json_twice(&format!(
+        "https://thumbnails.roblox.com/v1/games/icons?universeIds={}&returnPolicy=PlaceHolder&size=256x256&format=Webp&isCircular=false",
+        join(ids)
+    ));
+    let icon = found.iter().flat_map(|v| v["data"].as_array()).flatten().filter_map(|d| {
+        Some((d["targetId"].as_u64()?, d["imageUrl"].as_str()?.to_owned()))
+    });
+    Msg::Thumbs { wide: HashMap::new(), icon: icon.collect() }
 }
 
 pub fn enrich_users(users: &mut [User], cookie: Option<&str>) {
-    if users.is_empty() {
-        return;
-    }
-    for chunk in users.chunks_mut(50) {
-        let ids: Vec<u64> = chunk.iter().map(|u| u.id).collect();
-        if !ids.is_empty() {
-            if let Ok(v) = post_json(
+    let ids: Vec<u64> = users.iter().map(|u| u.id).collect();
+    let chunks: Vec<&[u64]> = ids.chunks(50).collect();
+    let parts = par_map(&chunks, 4, |ids| {
+        let names = || {
+            post_json(
                 "https://users.roblox.com/v1/users",
                 serde_json::json!({ "userIds": ids, "excludeBannedUsers": false }),
-            ) {
-                for item in v["data"].as_array().into_iter().flatten() {
-                    let Some(uid) = item["id"].as_u64() else { continue };
-                    if let Some(u) = chunk.iter_mut().find(|u| u.id == uid) {
-                        let name = str_of(&item["name"]);
-                        let disp = str_of(&item["displayName"]);
-                        if u.name.is_empty() && !name.is_empty() {
-                            u.name = name;
-                        }
-                        if u.display.is_empty() {
-                            u.display = if disp.is_empty() { u.name.clone() } else { disp };
-                        }
-                        u.verified = item["hasVerifiedBadge"].as_bool().unwrap_or(false);
-                    }
-                }
-            }
-        }
-        if let Ok(h) = get_json(&format!(
-            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={}&size=150x150&format=Png&isCircular=false",
-            join(&ids)
-        )) {
-            let map: HashMap<u64, String> = h["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|d| Some((d["targetId"].as_u64()?, str_of(&d["imageUrl"]))))
-                .collect();
-            for u in chunk.iter_mut() {
-                u.headshot = map.get(&u.id).cloned().unwrap_or_default();
-            }
-        }
-        if let Some(c) = cookie {
-            if let Ok(resp) = post_csrf(
+            )
+        };
+        let faces = || {
+            get_json(&format!(
+                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={}&size=150x150&format=Png&isCircular=false",
+                join(ids)
+            ))
+        };
+        let presence = || -> Option<Value> {
+            post_csrf(
                 "https://presence.roblox.com/v1/presence/users",
                 serde_json::json!({ "userIds": ids }),
-                Some(c),
+                Some(cookie?),
                 None,
-            ) {
-                if let Ok(p) = resp.into_json::<Value>() {
-                    for item in p["userPresences"].as_array().into_iter().flatten() {
-                        let Some(uid) = item["userId"].as_u64() else { continue };
-                        if let Some(u) = chunk.iter_mut().find(|u| u.id == uid) {
-                            let kind = item["userPresenceType"].as_u64().unwrap_or(0) as u8;
-                            u.presence = if kind == 4 { 0 } else { kind };
-                            u.location = str_of(&item["lastLocation"]);
-                            u.place_id = item["placeId"].as_u64().or_else(|| item["rootPlaceId"].as_u64());
-                        }
-                    }
-                }
+            )
+            .ok()?
+            .into_json()
+            .ok()
+        };
+        both(|| both(names, faces), presence)
+    });
+
+    let mut index: HashMap<u64, &mut User> = users.iter_mut().map(|u| (u.id, u)).collect();
+    for ((names, faces), presence) in &parts {
+        for item in names.iter().flat_map(|v| v["data"].as_array()).flatten() {
+            let Some(u) = item["id"].as_u64().and_then(|id| index.get_mut(&id)) else { continue };
+            if u.name.is_empty() {
+                u.name = str_of(&item["name"]);
             }
+            if u.display.is_empty() {
+                let shown = str_of(&item["displayName"]);
+                u.display = if shown.is_empty() { u.name.clone() } else { shown };
+            }
+            u.verified = item["hasVerifiedBadge"].as_bool().unwrap_or(false);
+        }
+        for d in faces.iter().flat_map(|v| v["data"].as_array()).flatten() {
+            if let Some(u) = d["targetId"].as_u64().and_then(|id| index.get_mut(&id)) {
+                u.headshot = str_of(&d["imageUrl"]);
+            }
+        }
+        for item in presence.iter().flat_map(|v| v["userPresences"].as_array()).flatten() {
+            let Some(u) = item["userId"].as_u64().and_then(|id| index.get_mut(&id)) else { continue };
+            let kind = item["userPresenceType"].as_u64().unwrap_or(0) as u8;
+            u.presence = if kind == 4 { 0 } else { kind };
+            u.location = str_of(&item["lastLocation"]);
+            u.place_id = item["placeId"].as_u64().or_else(|| item["rootPlaceId"].as_u64());
         }
     }
 }
@@ -1589,27 +1688,32 @@ pub fn fetch_follow_list_api(
 }
 
 pub fn build_profile(mut user: User) -> Profile {
-    enrich_users(std::slice::from_mut(&mut user), None);
-    let friends = get_json(&format!(
-        "https://friends.roblox.com/v1/users/{}/friends/count",
-        user.id
-    ))
-    .ok()
-    .and_then(|v| v["count"].as_u64())
-    .unwrap_or(0);
-    let avatar = get_json(&format!(
-        "https://thumbnails.roblox.com/v1/users/avatar?userIds={}&size=720x720&format=Png&isCircular=false",
-        user.id
-    ))
-    .ok()
-    .map(|v| str_of(&v["data"][0]["imageUrl"]))
-    .unwrap_or_default();
+    let id = user.id;
+    let (friends, (avatar, ())) = both(
+        || fetch_count(id, "friends"),
+        || both(|| fetch_avatar_render_url(id), || enrich_users(std::slice::from_mut(&mut user), None)),
+    );
     Profile {
         user,
         friends,
         avatar,
         robux: None,
     }
+}
+
+fn fetch_count(user_id: u64, endpoint: &str) -> u64 {
+    get_json(&format!("https://friends.roblox.com/v1/users/{user_id}/{endpoint}/count"))
+        .ok()
+        .and_then(|v| v["count"].as_u64())
+        .unwrap_or(0)
+}
+
+fn fetch_avatar_render_url(user_id: u64) -> String {
+    get_json(&format!(
+        "https://thumbnails.roblox.com/v1/users/avatar?userIds={user_id}&size=720x720&format=Png&isCircular=false"
+    ))
+    .map(|v| str_of(&v["data"][0]["imageUrl"]))
+    .unwrap_or_default()
 }
 
 pub fn fetch_user_currently_wearing(user_id: u64, cookie: Option<&str>) -> Vec<AvatarAsset> {
@@ -1792,60 +1896,46 @@ pub fn fetch_friend_profile(mut user: User, cookie: Option<String>) -> Result<Fr
     let verified = info["hasVerifiedBadge"].as_bool().unwrap_or(false);
     user.verified = verified;
 
-    enrich_users(std::slice::from_mut(&mut user), cookie.as_deref());
-
-    if let Ok(hd) = get_json(&format!(
-        "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size=420x420&format=Png&isCircular=false"
-    )) {
-        let hd_url = str_of(&hd["data"][0]["imageUrl"]);
-        if !hd_url.is_empty() {
-            user.headshot = hd_url;
+    let cookie = cookie.as_deref();
+    let identity = || {
+        let (hd, ()) = both(
+            || {
+                get_json(&format!(
+                    "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size=420x420&format=Png&isCircular=false"
+                ))
+                .map(|v| str_of(&v["data"][0]["imageUrl"]))
+                .unwrap_or_default()
+            },
+            || enrich_users(std::slice::from_mut(&mut user), cookie),
+        );
+        if !hd.is_empty() {
+            user.headshot = hd;
         }
-    }
-
-    let count_of = |endpoint: &str| -> u64 {
-        get_json(&format!("https://friends.roblox.com/v1/users/{id}/{endpoint}/count"))
-            .ok()
-            .and_then(|v| v["count"].as_u64())
-            .unwrap_or(0)
+        user.place_id
+            .and_then(|pid| games_by_places(&[pid]).into_iter().next())
     };
-    let friends = count_of("friends");
-    let followers = count_of("followers");
-    let following = count_of("followings");
-
-    let avatar = get_json(&format!(
-        "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size=720x720&format=Png&isCircular=false"
-    ))
-    .ok()
-    .map(|v| str_of(&v["data"][0]["imageUrl"]))
-    .unwrap_or_default();
-
-    let playing_game = user
-        .place_id
-        .and_then(|pid| games_by_places(&[pid]).into_iter().next());
-
-    let exp_ids: Vec<u64> = get_json(&format!(
-        "https://games.roblox.com/v2/users/{id}/games?accessFilter=2&limit=12"
-    ))
-    .ok()
-    .map(|v| {
-        v["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| g["id"].as_u64())
-            .collect()
-    })
-    .unwrap_or_default();
-    let experiences = if exp_ids.is_empty() {
-        Vec::new()
-    } else {
-        games_by_universe(&exp_ids)
+    let counts = || par_map(&["friends", "followers", "followings"], 3, |e| fetch_count(id, e));
+    let created_games = || {
+        let ids: Vec<u64> = get_json(&format!(
+            "https://games.roblox.com/v2/users/{id}/games?accessFilter=2&limit=12"
+        ))
+        .iter()
+        .flat_map(|v| v["data"].as_array())
+        .flatten()
+        .filter_map(|g| g["id"].as_u64())
+        .collect();
+        games_by_universe(&ids)
     };
-
-    let favorites = fetch_profile_favorites(id, cookie.as_deref());
-    let badges = fetch_user_badges(id);
-    let currently_wearing = fetch_user_currently_wearing(id, cookie.as_deref());
+    let (((playing_game, counts), (avatar, experiences)), ((favorites, badges), currently_wearing)) = both(
+        || both(|| both(identity, counts), || both(|| fetch_avatar_render_url(id), created_games)),
+        || {
+            both(
+                || both(|| fetch_profile_favorites(id, cookie), || fetch_user_badges(id)),
+                || fetch_user_currently_wearing(id, cookie),
+            )
+        },
+    );
+    let (friends, followers, following) = (counts[0], counts[1], counts[2]);
 
     Ok(FriendProfile {
         user,
@@ -1948,26 +2038,13 @@ pub fn fetch_authenticated_session(cookie: &str) -> Result<(Profile, Vec<User>),
         place_id: None,
         verified: me_json["hasVerifiedBadge"].as_bool().unwrap_or(false),
     };
-    let mut profile = build_profile(user);
-    profile.robux = fetch_robux_balance(id, cookie);
-
-    let friends = fetch_user_friends(id, Some(cookie)).unwrap_or_default();
+    let ((mut profile, robux), friends) = both(
+        || both(|| build_profile(user), || fetch_robux_balance(id, cookie)),
+        || fetch_user_friends(id, Some(cookie)).unwrap_or_default(),
+    );
+    profile.robux = robux;
 
     Ok((profile, friends))
-}
-
-pub fn parse_hex_color(hex: &str) -> Color32 {
-    let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&clean[0..2], 16),
-            u8::from_str_radix(&clean[2..4], 16),
-            u8::from_str_radix(&clean[4..6], 16),
-        ) {
-            return Color32::from_rgb(r, g, b);
-        }
-    }
-    Color32::from_rgb(163, 162, 165)
 }
 
 pub fn asset_type_id_from_name(name: &str) -> u64 {
@@ -2043,71 +2120,6 @@ pub fn fetch_asset_thumbs(ids: &[u64]) -> HashMap<u64, String> {
     map
 }
 
-pub fn parse_avatar_state_json(v: &Value) -> AvatarState {
-    let avatar_type = match v["playerAvatarType"].as_str() {
-        Some("R6") => "R6".to_string(),
-        _ => "R15".to_string(),
-    };
-    let s = &v["scales"];
-    let scales = AvatarScales {
-        height: s["height"].as_f64().unwrap_or(1.0) as f32,
-        width: s["width"].as_f64().unwrap_or(1.0) as f32,
-        head: s["head"].as_f64().unwrap_or(1.0) as f32,
-        depth: s["depth"].as_f64().unwrap_or(1.0) as f32,
-        proportion: s["proportion"].as_f64().unwrap_or(0.0) as f32,
-        body_type: s["bodyType"].as_f64().unwrap_or(0.0) as f32,
-    };
-    let c = &v["bodyColors"];
-    let colors = BodyColors {
-        head: c["headColorId"].as_u64().unwrap_or(194),
-        torso: c["torsoColorId"].as_u64().unwrap_or(23),
-        right_arm: c["rightArmColorId"].as_u64().unwrap_or(194),
-        left_arm: c["leftArmColorId"].as_u64().unwrap_or(194),
-        right_leg: c["rightLegColorId"].as_u64().unwrap_or(102),
-        left_leg: c["leftLegColorId"].as_u64().unwrap_or(102),
-    };
-    let mut wearing: Vec<AvatarAsset> = v["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            let id = a["id"].as_u64()?;
-            let name = str_of(&a["name"]);
-            let type_name = str_of(&a["assetType"]["name"]);
-            let type_id = a["assetType"]["id"]
-                .as_u64()
-                .unwrap_or_else(|| asset_type_id_from_name(&type_name));
-            let meta = if a["meta"].is_null() {
-                None
-            } else {
-                Some(a["meta"].clone())
-            };
-            Some(AvatarAsset {
-                id,
-                name,
-                asset_type_id: type_id,
-                asset_type_name: type_name,
-                thumb: String::new(),
-                meta,
-                creator_name: String::new(),
-                creator_verified: false,
-                price: None,
-            })
-        })
-        .collect();
-    let ids: Vec<u64> = wearing.iter().map(|a| a.id).collect();
-    let thumbs = fetch_asset_thumbs(&ids);
-    for a in &mut wearing {
-        a.thumb = thumbs.get(&a.id).cloned().unwrap_or_default();
-    }
-    AvatarState {
-        avatar_type,
-        scales,
-        colors,
-        wearing,
-    }
-}
-
 pub fn enrich_assets(assets: &mut [AvatarAsset], cookie: Option<&str>) {
     if assets.is_empty() {
         return;
@@ -2147,13 +2159,6 @@ pub fn enrich_assets(assets: &mut [AvatarAsset], cookie: Option<&str>) {
     }
 }
 
-pub fn fetch_avatar_state(cookie: &str) -> Result<AvatarState, String> {
-    let v = auth_get_json("https://avatar.roblox.com/v1/avatar", Some(cookie))?;
-    let mut state = parse_avatar_state_json(&v);
-    enrich_assets(&mut state.wearing, Some(cookie));
-    Ok(state)
-}
-
 pub fn fetch_avatar_palette() -> Vec<PaletteColor> {
     let Ok(v) = get_json("https://avatar.roblox.com/v1/avatar-rules") else {
         return Vec::new();
@@ -2164,18 +2169,16 @@ pub fn fetch_avatar_palette() -> Vec<PaletteColor> {
         .flatten()
         .filter_map(|c| {
             Some(PaletteColor {
-                id: c["brickColorId"].as_u64()?,
                 name: str_of(&c["name"]),
-                color: parse_hex_color(&str_of(&c["hexColor"])),
+                color: crate::wardrobe::parse_hex(c["hexColor"].as_str()?)?,
             })
         })
         .collect()
 }
 
 pub fn fetch_avatar_session(cookie: &str) -> Result<(AvatarState, Vec<PaletteColor>), String> {
-    let state = fetch_avatar_state(cookie)?;
-    let palette = fetch_avatar_palette();
-    Ok((state, palette))
+    let (state, palette) = both(|| crate::wardrobe::fetch(cookie), fetch_avatar_palette);
+    Ok((state?, palette))
 }
 
 pub fn fetch_avatar_inventory(
@@ -2187,6 +2190,9 @@ pub fn fetch_avatar_inventory(
     let Some(types) = tab.inventory_query() else {
         return Ok((Vec::new(), None));
     };
+    if crate::app::DEMO {
+        return demo_inventory(tab);
+    }
     let mut url = format!(
         "https://inventory.roblox.com/v2/users/{user_id}/inventory?assetTypes={types}&limit=50&sortOrder=Desc"
     );
@@ -2229,6 +2235,40 @@ pub fn fetch_avatar_inventory(
     }
     enrich_assets(&mut items, Some(cookie));
     Ok((items, next_cursor))
+}
+
+/// Items from Roblox's public catalogue, standing in for an inventory.
+fn demo_inventory(tab: AvatarTab) -> Result<(Vec<AvatarAsset>, Option<String>), String> {
+    let search = match tab {
+        AvatarTab::Accessories => "Category=11&CreatorName=Roblox",
+        AvatarTab::Hair => "Category=4&Subcategory=20&CreatorName=Roblox",
+        AvatarTab::Shirts => "Category=3&Subcategory=12&CreatorName=Roblox",
+        AvatarTab::Pants => "Category=3&Subcategory=14&CreatorName=Roblox",
+        AvatarTab::TShirts => "Category=3&Subcategory=13&CreatorName=Roblox",
+        AvatarTab::Layered => "category=Clothing&subcategory=JacketAccessories",
+        AvatarTab::Animations => "Category=12&CreatorName=Roblox",
+        _ => return Ok((Vec::new(), None)),
+    };
+    let v = get_json(&format!("https://catalog.roblox.com/v1/search/items/details?{search}&Limit=30"))?;
+    let mut items: Vec<AvatarAsset> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let kind = i["assetType"].as_u64()?;
+            Some(AvatarAsset {
+                id: i["id"].as_u64()?,
+                name: str_of(&i["name"]),
+                asset_type_id: kind,
+                asset_type_name: crate::wardrobe::kind_name(kind)?.to_owned(),
+                creator_name: str_of(&i["creatorName"]),
+                creator_verified: i["creatorHasVerifiedBadge"].as_bool().unwrap_or(false),
+                ..Default::default()
+            })
+        })
+        .collect();
+    crate::wardrobe::add_pictures(&mut items);
+    Ok((items, None))
 }
 
 fn parse_outfit_list(v: &Value) -> Vec<OutfitItem> {
@@ -2322,371 +2362,33 @@ pub fn fetch_avatar_outfits(
     Ok((outfits, has_more))
 }
 
-pub fn fetch_user_renders(user_id: u64) -> (String, String) {
-    let mut avatar_url = String::new();
-    let mut headshot_url = String::new();
-    for attempt in 0..5 {
+/// The full-body and headshot pictures. After a change Roblox keeps handing out the old ones until
+/// the new ones are drawn, so this waits for links other than `shown`.
+pub fn fetch_user_renders(user_id: u64, shown: [&str; 2]) -> [String; 2] {
+    let links = [
+        format!("https://thumbnails.roblox.com/v1/users/avatar?userIds={user_id}&size=720x720&format=Png&isCircular=false"),
+        format!("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={user_id}&size=150x150&format=Png&isCircular=false"),
+    ];
+    let mut found = [String::new(), String::new()];
+    for attempt in 0..10 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(450));
+            thread::sleep(Duration::from_millis(1200));
         }
-        if avatar_url.is_empty() {
-            if let Ok(v) = get_json(&format!(
-                "https://thumbnails.roblox.com/v1/users/avatar?userIds={user_id}&size=720x720&format=Png&isCircular=false"
-            )) {
-                let state = v["data"][0]["state"].as_str().unwrap_or("");
-                let url = str_of(&v["data"][0]["imageUrl"]);
-                if state == "Completed" && !url.is_empty() {
-                    avatar_url = url;
-                }
+        for (i, link) in links.iter().enumerate() {
+            if !found[i].is_empty() && found[i] != shown[i] {
+                continue;
+            }
+            let Ok(v) = get_json(link) else { continue };
+            let d = &v["data"][0];
+            if d["state"].as_str() == Some("Completed") {
+                found[i] = str_of(&d["imageUrl"]);
             }
         }
-        if headshot_url.is_empty() {
-            if let Ok(v) = get_json(&format!(
-                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={user_id}&size=150x150&format=Png&isCircular=false"
-            )) {
-                let state = v["data"][0]["state"].as_str().unwrap_or("");
-                let url = str_of(&v["data"][0]["imageUrl"]);
-                if state == "Completed" && !url.is_empty() {
-                    headshot_url = url;
-                }
-            }
-        }
-        if !avatar_url.is_empty() && !headshot_url.is_empty() {
+        if (0..2).all(|i| !found[i].is_empty() && found[i] != shown[i]) {
             break;
         }
     }
-    (avatar_url, headshot_url)
-}
-
-pub fn avatar_assets_payload(assets: &[AvatarAsset]) -> Value {
-    let arr: Vec<Value> = assets
-        .iter()
-        .map(|a| {
-            let mut obj = serde_json::json!({ "id": a.id });
-            if let Some(m) = &a.meta {
-                obj["meta"] = m.clone();
-            }
-            obj
-        })
-        .collect();
-    serde_json::json!({ "assets": arr })
-}
-
-pub fn is_single_slot_asset(asset_type_id: u64) -> bool {
-    matches!(
-        asset_type_id,
-        2 | 11 | 12 | 17 | 18 | 19 | 27 | 28 | 29 | 30 | 31 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55
-            | 56 | 78 | 79
-    )
-}
-
-pub fn compute_toggled_assets(wearing: &[AvatarAsset], item: &AvatarAsset) -> (Vec<AvatarAsset>, bool) {
-    if wearing.iter().any(|w| w.id == item.id) {
-        let next = wearing
-            .iter()
-            .filter(|w| w.id != item.id)
-            .cloned()
-            .collect();
-        return (next, false);
-    }
-    let single = if item.asset_type_id != 0 {
-        is_single_slot_asset(item.asset_type_id)
-    } else {
-        is_single_slot_asset(asset_type_id_from_name(&item.asset_type_name))
-    };
-    let mut next: Vec<AvatarAsset> = if single {
-        wearing
-            .iter()
-            .filter(|w| {
-                if item.asset_type_id != 0 && w.asset_type_id != 0 {
-                    w.asset_type_id != item.asset_type_id
-                } else {
-                    !w.asset_type_name.eq_ignore_ascii_case(&item.asset_type_name)
-                }
-            })
-            .cloned()
-            .collect()
-    } else {
-        wearing.to_vec()
-    };
-    next.push(item.clone());
-    (next, true)
-}
-
-pub fn post_wearing_assets(cookie: &str, assets: &[AvatarAsset]) -> Result<(), String> {
-    let resp = post_csrf(
-        "https://avatar.roblox.com/v2/avatar/set-wearing-assets",
-        avatar_assets_payload(assets),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    )?;
-    if let Ok(v) = resp.into_json::<Value>() {
-        if v["success"].as_bool() == Some(false) {
-            return Err("Roblox could not equip one or more selected items.".to_string());
-        }
-    }
-    Ok(())
-}
-
-pub fn finish_avatar_update(
-    user_id: u64,
-    cookie: &str,
-    note: String,
-) -> Result<(AvatarState, String, String, String), String> {
-    let state = fetch_avatar_state(cookie)?;
-    let (avatar_url, headshot_url) = fetch_user_renders(user_id);
-    Ok((state, avatar_url, headshot_url, note))
-}
-
-pub fn apply_avatar_assets(
-    user_id: u64,
-    cookie: &str,
-    assets: &[AvatarAsset],
-    note: String,
-) -> Result<(AvatarState, String, String, String), String> {
-    post_wearing_assets(cookie, assets)?;
-    finish_avatar_update(user_id, cookie, note)
-}
-
-pub fn apply_avatar_type(
-    user_id: u64,
-    cookie: &str,
-    avatar_type: &str,
-) -> Result<(AvatarState, String, String, String), String> {
-    post_csrf(
-        "https://avatar.roblox.com/v1/avatar/set-player-avatar-type",
-        serde_json::json!({ "playerAvatarType": avatar_type }),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    )?;
-    finish_avatar_update(user_id, cookie, format!("Switched avatar rig to {avatar_type}."))
-}
-
-pub fn apply_body_colors(
-    user_id: u64,
-    cookie: &str,
-    colors: BodyColors,
-) -> Result<(AvatarState, String, String, String), String> {
-    post_csrf(
-        "https://avatar.roblox.com/v1/avatar/set-body-colors",
-        serde_json::json!({
-            "headColorId": colors.head,
-            "torsoColorId": colors.torso,
-            "rightArmColorId": colors.right_arm,
-            "leftArmColorId": colors.left_arm,
-            "rightLegColorId": colors.right_leg,
-            "leftLegColorId": colors.left_leg,
-        }),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    )?;
-    finish_avatar_update(user_id, cookie, "Updated avatar skin tone.".to_string())
-}
-
-pub fn apply_avatar_scales(
-    user_id: u64,
-    cookie: &str,
-    scales: AvatarScales,
-) -> Result<(AvatarState, String, String, String), String> {
-    post_csrf(
-        "https://avatar.roblox.com/v1/avatar/set-scales",
-        serde_json::json!({
-            "height": (scales.height * 100.0).round() / 100.0,
-            "width": (scales.width * 100.0).round() / 100.0,
-            "head": (scales.head * 100.0).round() / 100.0,
-            "depth": (scales.depth * 100.0).round() / 100.0,
-            "proportion": (scales.proportion * 100.0).round() / 100.0,
-            "bodyType": (scales.body_type * 100.0).round() / 100.0,
-        }),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    )?;
-    finish_avatar_update(user_id, cookie, "Updated avatar body scales.".to_string())
-}
-
-pub fn apply_wear_outfit(
-    user_id: u64,
-    cookie: &str,
-    outfit: &OutfitItem,
-) -> Result<(AvatarState, String, String, String), String> {
-    let details = auth_get_json(
-        &format!("https://avatar.roblox.com/v1/outfits/{}/details", outfit.id),
-        Some(cookie),
-    )?;
-    let parsed = parse_avatar_state_json(&details);
-    let _ = post_csrf(
-        "https://avatar.roblox.com/v1/avatar/set-player-avatar-type",
-        serde_json::json!({ "playerAvatarType": parsed.avatar_type }),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    );
-    let _ = post_csrf(
-        "https://avatar.roblox.com/v1/avatar/set-body-colors",
-        serde_json::json!({
-            "headColorId": parsed.colors.head,
-            "torsoColorId": parsed.colors.torso,
-            "rightArmColorId": parsed.colors.right_arm,
-            "leftArmColorId": parsed.colors.left_arm,
-            "rightLegColorId": parsed.colors.right_leg,
-            "leftLegColorId": parsed.colors.left_leg,
-        }),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    );
-    let s = &details["scale"];
-    if s.is_object() {
-        let _ = post_csrf(
-            "https://avatar.roblox.com/v1/avatar/set-scales",
-            s.clone(),
-            Some(cookie),
-            Some("https://www.roblox.com/my/avatar"),
-        );
-    }
-    post_wearing_assets(cookie, &parsed.wearing)?;
-    finish_avatar_update(user_id, cookie, format!("Equipped outfit \"{}\".", outfit.name))
-}
-
-fn brick_hex_from_palette(id: u64, palette: &[PaletteColor]) -> String {
-    let c = palette
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| p.color)
-        .unwrap_or(eframe::egui::Color32::from_rgb(163, 162, 165));
-    format!("{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
-}
-
-pub fn create_avatar_outfit(
-    cookie: &str,
-    name: &str,
-    fallback_state: Option<AvatarState>,
-    palette: &[PaletteColor],
-) -> Result<String, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("Please enter an outfit name.".to_string());
-    }
-    let state = match fallback_state {
-        Some(s) => s,
-        None => fetch_avatar_state(cookie)?,
-    };
-
-    let v2 = auth_get_json("https://avatar.roblox.com/v2/avatar/avatar", Some(cookie)).ok();
-    let v4_assets = v2
-        .as_ref()
-        .and_then(|v| v["assets"].as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|a| {
-                    let id = a["id"].as_u64()?;
-                    let mut obj = serde_json::json!({ "id": id });
-                    if let Some(m) = a.get("meta").filter(|m| !m.is_null()) {
-                        obj["meta"] = m.clone();
-                    }
-                    Some(obj)
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| {
-            state
-                .wearing
-                .iter()
-                .map(|a| {
-                    let mut obj = serde_json::json!({ "id": a.id });
-                    if let Some(m) = &a.meta {
-                        obj["meta"] = m.clone();
-                    }
-                    obj
-                })
-                .collect()
-        });
-
-    let body_color3s = v2
-        .as_ref()
-        .and_then(|v| v.get("bodyColor3s").filter(|c| c.is_object()).cloned())
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "headColor3": brick_hex_from_palette(state.colors.head, palette),
-                "torsoColor3": brick_hex_from_palette(state.colors.torso, palette),
-                "rightArmColor3": brick_hex_from_palette(state.colors.right_arm, palette),
-                "leftArmColor3": brick_hex_from_palette(state.colors.left_arm, palette),
-                "rightLegColor3": brick_hex_from_palette(state.colors.right_leg, palette),
-                "leftLegColor3": brick_hex_from_palette(state.colors.left_leg, palette),
-            })
-        });
-
-    let scale_json = v2
-        .as_ref()
-        .and_then(|v| v.get("scales").filter(|s| s.is_object()).cloned())
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "height": (state.scales.height * 100.0).round() / 100.0,
-                "width": (state.scales.width * 100.0).round() / 100.0,
-                "head": (state.scales.head * 100.0).round() / 100.0,
-                "depth": (state.scales.depth * 100.0).round() / 100.0,
-                "proportion": (state.scales.proportion * 100.0).round() / 100.0,
-                "bodyType": (state.scales.body_type * 100.0).round() / 100.0,
-            })
-        });
-
-    let rig = v2
-        .as_ref()
-        .and_then(|v| v["playerAvatarType"].as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(state.avatar_type.as_str());
-
-    let v4_body = serde_json::json!({
-        "name": trimmed,
-        "outfitType": "Avatar",
-        "assets": v4_assets,
-        "bodyColor3s": body_color3s,
-        "scale": scale_json,
-        "playerAvatarType": rig,
-    });
-
-    match post_csrf(
-        "https://avatar.roblox.com/v4/outfits/create",
-        v4_body,
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    ) {
-        Ok(_) => Ok(format!("Saved outfit \"{trimmed}\".")),
-        Err(v4_err) => {
-            let asset_ids: Vec<u64> = state.wearing.iter().map(|a| a.id).collect();
-            let v1_body = serde_json::json!({
-                "name": trimmed,
-                "assetIds": asset_ids,
-                "bodyColors": {
-                    "headColorId": state.colors.head,
-                    "torsoColorId": state.colors.torso,
-                    "rightArmColorId": state.colors.right_arm,
-                    "leftArmColorId": state.colors.left_arm,
-                    "rightLegColorId": state.colors.right_leg,
-                    "leftLegColorId": state.colors.left_leg,
-                },
-                "scale": scale_json,
-                "playerAvatarType": state.avatar_type,
-            });
-            match post_csrf(
-                "https://avatar.roblox.com/v1/outfits/create",
-                v1_body,
-                Some(cookie),
-                Some("https://www.roblox.com/my/avatar"),
-            ) {
-                Ok(_) => Ok(format!("Saved outfit \"{trimmed}\".")),
-                Err(_) => Err(v4_err),
-            }
-        }
-    }
-}
-
-pub fn delete_avatar_outfit(cookie: &str, outfit: &OutfitItem) -> Result<String, String> {
-    post_csrf(
-        &format!("https://avatar.roblox.com/v1/outfits/{}/delete", outfit.id),
-        serde_json::json!({}),
-        Some(cookie),
-        Some("https://www.roblox.com/my/avatar"),
-    )?;
-    Ok(format!("Deleted outfit \"{}\".", outfit.name))
+    found
 }
 
 pub fn start_quick_login(tx: Sender<Msg>, ctx: egui::Context) -> Arc<AtomicBool> {
@@ -2852,6 +2554,23 @@ pub fn check_roblox_update(local_player: Option<&std::path::Path>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_connections_are_retried_on_a_new_socket() {
+        let one = ["10.0.0.1:443".parse().unwrap()];
+        assert_eq!(connect_attempts(&one), vec![one[0]; 4]);
+        let many: Vec<_> = (1..=6).map(|i| format!("10.0.0.{i}:443").parse().unwrap()).collect();
+        assert_eq!(connect_attempts(&many), many);
+        assert!(connect_attempts(&[]).is_empty());
+    }
+
+    #[test]
+    fn par_map_keeps_order_and_covers_every_item() {
+        let items: Vec<u64> = (0..50).collect();
+        assert_eq!(par_map(&items, 8, |n| n * 2), items.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert!(par_map(&[] as &[u64], 8, |n| *n).is_empty());
+        assert_eq!(both(|| 1, || "b"), (1, "b"));
+    }
 
     #[test]
     fn detects_roblox_client_update_when_version_differs() {

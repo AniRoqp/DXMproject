@@ -274,10 +274,25 @@ pub fn parse_crash_handler_attachment(cmd: &str) -> Option<(u32, PathBuf)> {
     }
 }
 
+#[derive(Clone)]
 pub struct RbxProc {
     pub pid: u32,
     pub start_ms: u64,
     pub cmdline: String,
+}
+
+/// The running Roblox processes, at most two seconds old. Cheap enough to call while drawing.
+pub fn recent_roblox_processes() -> Vec<RbxProc> {
+    static LAST: std::sync::Mutex<Option<(Instant, Vec<RbxProc>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match &*last {
+        Some((at, procs)) if at.elapsed() < Duration::from_secs(2) => procs.clone(),
+        _ => {
+            let procs = enumerate_roblox_processes().0;
+            *last = Some((Instant::now(), procs.clone()));
+            procs
+        }
+    }
 }
 
 pub fn enumerate_roblox_processes() -> (Vec<RbxProc>, HashMap<u32, PathBuf>) {
@@ -596,7 +611,11 @@ pub fn start_roblox_watcher(
                     let _ = tx.send(Msg::RobloxSessionUpdated(None));
                     ctx.request_repaint();
                 }
-                thread::sleep(Duration::from_millis(if auto_close { 1000 } else { 1500 }));
+                // Listing processes is the watcher's only cost while Roblox is closed. Look often
+                // right after a launch, rarely otherwise.
+                let launch_age_ms =
+                    now_unix_ms().saturating_sub(last_launch_ms.load(Ordering::Relaxed));
+                thread::sleep(Duration::from_millis(if launch_age_ms < 60_000 { 1000 } else { 3000 }));
                 continue;
             }
 
@@ -711,7 +730,14 @@ pub fn start_roblox_watcher(
                 let _ = tx.send(Msg::RobloxSessionUpdated(active_playing_place));
                 ctx.request_repaint();
             }
-            thread::sleep(Duration::from_millis(if auto_close { 500 } else { 1500 }));
+            // Mid-game nothing changes for minutes; the close checks below still need sub-second
+            // steps once the player is back in the Roblox app.
+            let settled = active_playing_place.is_some() && launch_age_ms > 60_000;
+            thread::sleep(Duration::from_millis(match (settled, auto_close) {
+                (true, _) => 2500,
+                (false, true) => 700,
+                (false, false) => 2000,
+            }));
         }
     });
 }
@@ -830,11 +856,11 @@ pub fn handler_status() -> String {
     if let Ok(me) = env::current_exe() {
         let mine = format!("\"{}\" \"%1\"", me.display());
         if current.eq_ignore_ascii_case(&mine) {
-            return "rustblox (this app)".to_string();
+            return "DXMproject (this app)".to_string();
         }
     }
-    if current.to_ascii_lowercase().contains("rustblox") {
-        "rustblox (another path)".to_string()
+    if current.to_ascii_lowercase().contains("dxmproject") {
+        "DXMproject (another path)".to_string()
     } else {
         "Default Roblox launcher".to_string()
     }
@@ -851,9 +877,15 @@ pub fn register() -> Result<String, String> {
     if current == mine {
         return Ok("Already registered".to_string());
     }
-    fs::write(data_dir().join("original_command.txt"), &current).map_err(|e| e.to_string())?;
+    // Back up Roblox's own command only. Another copy of this app (or RustBlox, its old name) is
+    // only worth keeping when there is nothing better to restore.
+    let lower = current.to_ascii_lowercase();
+    let backup = data_dir().join("original_command.txt");
+    if !(lower.contains("dxmproject") || lower.contains("rustblox")) || !backup.exists() {
+        fs::write(&backup, &current).map_err(|e| e.to_string())?;
+    }
     key.set_value("", &mine).map_err(|e| e.to_string())?;
-    Ok("rustblox now opens Roblox links".to_string())
+    Ok("DXMproject now opens Roblox links".to_string())
 }
 
 pub fn restore() -> Result<String, String> {

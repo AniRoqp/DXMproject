@@ -99,7 +99,7 @@ pub struct FastFlagsConfig {
     pub custom_flags: BTreeMap<String, Value>,
 }
 
-/// Keys controlled by rustblox's built-in FastFlags toggles so turning a
+/// Keys controlled by dxmproject's built-in FastFlags toggles so turning a
 /// toggle off cleanly removes its entries from `ClientAppSettings.json`.
 const BUILTIN_MANAGED_KEYS: [&str; 16] = [
     "DFIntTaskSchedulerTargetFps",

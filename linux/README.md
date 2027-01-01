@@ -1,7 +1,7 @@
-# Rustblox Linux Preview
+# DXMproject Linux Preview
 
 This is the experimental Linux launcher, kept separate from the Windows
-Legacy application in the repository root. It does not replace or change the
+application in the repository root. It does not replace or change the
 Windows source or release.
 
 ## Requirements
@@ -42,5 +42,5 @@ measure Roblox gameplay FPS or GPU performance.
 ## Status
 
 This is a development preview, not a complete standalone Linux distribution.
-The Windows Legacy build remains in the repository root and is not modified by
+The Windows application remains in the repository root and is not modified by
 the Linux launcher.

@@ -5,6 +5,9 @@ use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use serde_json::Value;
 use std::io::Read;
 
+use crate::api::{agent, par_map};
+use crate::avatar_gpu::{AvatarGpu, View};
+
 /// Roblox CDN sharding algorithm: assets starting with 30DAY- or raw hex hashes
 /// must be downloaded from t{sub}.rbxcdn.com where sub = (hash bytes XOR 31) % 8.
 pub fn rbx_cdn_url(hash: &str) -> String {
@@ -19,7 +22,8 @@ pub fn rbx_cdn_url(hash: &str) -> String {
 /// Download raw asset bytes from Roblox CDN, automatically decompressing gzip if present.
 pub fn download_rbx_asset(hash: &str) -> Result<Vec<u8>, String> {
     let url = rbx_cdn_url(hash);
-    let resp = ureq::get(&url)
+    let resp = agent()
+        .get(&url)
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .set("Referer", "https://www.roblox.com/")
         .call()
@@ -74,10 +78,13 @@ pub struct Avatar3DModel {
     pub texture_hashes: Vec<String>,
 }
 
-/// Loaded texture data ready for egui
+/// One of the model's pictures. Kept even when the download failed: triangles refer to pictures by
+/// position, so leaving one out would dress every later part in the wrong one.
 pub struct LoadedTexture {
     pub hash: String,
-    pub image: egui::ColorImage,
+    /// Dropped once it has been uploaded to the GPU.
+    pub pixels: Option<image::RgbaImage>,
+    /// Only for renderers without their own GPU path.
     pub handle: Option<egui::TextureHandle>,
 }
 
@@ -89,10 +96,37 @@ pub struct Avatar3DState {
     pub zoom: f32,
     pub model: Option<Avatar3DModel>,
     pub textures: Vec<LoadedTexture>,
+    /// Missing when the window itself isn't drawn through wgpu.
+    pub gpu: Option<AvatarGpu>,
+    /// Whether `gpu` already has the current model.
+    pub uploaded: bool,
     pub loading: bool,
     pub reload_pending: bool,
     pub err: Option<String>,
     pub loaded_user_id: Option<u64>,
+    /// Which of Roblox's drawings `model` is.
+    pub url: Option<String>,
+}
+
+impl Avatar3DState {
+    /// Forgets the avatar but keeps the graphics card set up.
+    pub fn clear(&mut self) {
+        *self = Self { gpu: self.gpu.take(), ..Self::default() };
+    }
+
+    pub fn show(&mut self, user_id: u64, loaded: Loaded) {
+        self.err = None;
+        let Loaded::New { model, textures, url } = loaded else { return };
+        if self.model.is_none() || self.loaded_user_id != Some(user_id) {
+            self.yaw = model.default_yaw;
+            self.pitch = DEFAULT_PITCH;
+        }
+        self.loaded_user_id = Some(user_id);
+        self.model = Some(model);
+        self.textures = textures;
+        self.uploaded = false;
+        self.url = Some(url).filter(|u| !u.is_empty());
+    }
 }
 
 const DEFAULT_YAW: f32 = 0.0;
@@ -107,10 +141,13 @@ impl Default for Avatar3DState {
             zoom: 1.0,
             model: None,
             textures: Vec::new(),
+            gpu: None,
+            uploaded: false,
             loading: false,
             reload_pending: false,
             err: None,
             loaded_user_id: None,
+            url: None,
         }
     }
 }
@@ -466,20 +503,27 @@ pub fn parse_avatar_3d(
 }
 
 /// Fetch avatar 3D data from Roblox thumbnails API and CDN
-pub fn load_avatar_3d_data(
-    user_id: u64,
-    cookie: Option<&str>,
-) -> Result<(Avatar3DModel, Vec<(String, Vec<u8>)>), String> {
+pub enum Loaded {
+    New { model: Avatar3DModel, textures: Vec<LoadedTexture>, url: String },
+    /// Roblox still shows the same avatar, as after changing an animation.
+    Same,
+}
+
+/// Fetches the avatar Roblox has drawn. After a change it keeps handing out the old one for a
+/// while, so `shown` says which one is already on screen.
+pub fn load_avatar_3d_data(user_id: u64, cookie: Option<&str>, shown: Option<&str>) -> Result<Loaded, String> {
     let url = format!("https://thumbnails.roblox.com/v1/users/avatar-3d?userId={user_id}");
     let mut manifest_url: Option<String> = None;
     let mut last_state = String::from("Pending");
 
     // Roblox often returns `state: "Pending"` with null `imageUrl` while generating the 3D bundle.
-    for attempt in 0..12 {
+    let mut same = 0;
+    for attempt in 0..30 {
         if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(450));
+            std::thread::sleep(std::time::Duration::from_millis(if attempt < 5 { 450 } else { 900 }));
         }
-        let mut req = ureq::get(&url)
+        let mut req = agent()
+            .get(&url)
             .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .set("Referer", "https://www.roblox.com/");
         if let Some(c) = cookie {
@@ -495,6 +539,13 @@ pub fn load_avatar_3d_data(
         let state = json["state"].as_str().unwrap_or("unknown");
         last_state = state.to_string();
         if let Some(u) = json["imageUrl"].as_str().filter(|s| !s.is_empty()) {
+            if shown == Some(u) {
+                same += 1;
+                if same > 8 {
+                    return Ok(Loaded::Same);
+                }
+                continue;
+            }
             manifest_url = Some(u.to_string());
             break;
         }
@@ -507,7 +558,8 @@ pub fn load_avatar_3d_data(
         manifest_url.ok_or_else(|| format!("Avatar 3D thumbnail status: {last_state}"))?;
 
     // Download manifest JSON from CDN
-    let manifest_resp = ureq::get(&image_url)
+    let manifest_resp = agent()
+        .get(&image_url)
         .set("User-Agent", "Mozilla/5.0")
         .call()
         .map_err(|e| format!("Manifest download error: {e}"))?;
@@ -520,37 +572,93 @@ pub fn load_avatar_3d_data(
         .ok_or_else(|| "No obj hash in manifest".to_string())?;
     let mtl_hash = manifest["mtl"].as_str();
 
-    let mut tex_hashes = Vec::new();
-    if let Some(arr) = manifest["textures"].as_array() {
-        for t in arr {
-            if let Some(h) = t.as_str() {
-                tex_hashes.push(h.to_string());
-            }
-        }
-    }
+    let listed: Vec<String> = manifest["textures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_owned))
+        .collect();
 
-    // Download OBJ bytes
-    let obj_bytes = download_rbx_asset(obj_hash)?;
-
-    // Download MTL bytes if available
-    let mtl_bytes = if let Some(mh) = mtl_hash {
-        download_rbx_asset(mh).ok()
-    } else {
-        None
+    // A dropped connection must not cost the avatar its face or its shirt.
+    let fetch = |hash: &str| {
+        download_rbx_asset(hash).or_else(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            download_rbx_asset(hash)
+        })
     };
-
-    // Download texture bytes
-    let mut raw_textures = Vec::new();
-    for th in &tex_hashes {
-        if let Ok(bytes) = download_rbx_asset(th) {
-            raw_textures.push((th.clone(), bytes));
-        }
-    }
-
-    let mut model = parse_avatar_3d(&obj_bytes, mtl_bytes.as_deref(), &tex_hashes)?;
+    let (obj, mtl) = crate::api::both(|| fetch(obj_hash), || mtl_hash.and_then(|h| fetch(h).ok()));
+    let mut model = parse_avatar_3d(&obj?, mtl.as_deref(), &listed)?;
+    let textures = par_map(&model.texture_hashes, 8, |hash| LoadedTexture {
+        hash: hash.clone(),
+        pixels: fetch(hash).ok().and_then(|b| Some(image::load_from_memory(&b).ok()?.into_rgba8())),
+        handle: None,
+    });
     model.default_yaw = compute_manifest_default_yaw(&manifest, model.center);
 
-    Ok((model, raw_textures))
+    Ok(Loaded::New { model, textures, url: image_url })
+}
+
+/// A plain figure in the look's own colours, for builds without an account: thicker boxes for
+/// every layer, so that layers and colours can be seen to work.
+pub fn demo_figure(look: &crate::types::AvatarState) -> Loaded {
+    const WHITE: Color32 = Color32::WHITE;
+    let mut triangles = Vec::new();
+    let mut part = |low: [f32; 3], high: [f32; 3], grow: f32, rgb: [u8; 3]| {
+        let paint = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let (low, high) = (low.map(|v| v - grow), high.map(|v| v + grow));
+        for axis in 0..3 {
+            for (side, sign) in [(low[axis], -1.0), (high[axis], 1.0)] {
+                let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                let corner = |a: f32, b: f32| {
+                    let mut pos = [0.0; 3];
+                    (pos[axis], pos[u], pos[w]) = (side, a, b);
+                    let mut normal = [0.0; 3];
+                    normal[axis] = sign;
+                    AvatarVertex { pos, normal, uv: [0.0; 2], color: WHITE }
+                };
+                let c = [corner(low[u], low[w]), corner(high[u], low[w]), corner(high[u], high[w]), corner(low[u], high[w])];
+                for [a, b, d] in [[0, 1, 2], [0, 2, 3]] {
+                    triangles.push(AvatarTriangle {
+                        v: [c[a].clone(), c[b].clone(), c[d].clone()],
+                        texture_index: None,
+                        base_color: paint,
+                        normal: c[0].normal,
+                    });
+                }
+            }
+        }
+    };
+    let c = look.colors.0;
+    let boxes = [
+        ([-0.6, 4.0, -0.6], [0.6, 5.2, 0.6]),
+        ([-1.0, 2.0, -0.5], [1.0, 4.0, 0.5]),
+        ([1.0, 2.0, -0.5], [2.0, 4.0, 0.5]),
+        ([-2.0, 2.0, -0.5], [-1.0, 4.0, 0.5]),
+        ([0.0, 0.0, -0.5], [1.0, 2.0, 0.5]),
+        ([-1.0, 0.0, -0.5], [0.0, 2.0, 0.5]),
+    ];
+    for ((low, high), rgb) in boxes.iter().zip(c) {
+        part(*low, *high, 0.0, rgb);
+    }
+    // Eyes and mouth, so that front and back differ.
+    for (low, high) in [([-0.3, 4.7, -0.62], [-0.18, 4.9, -0.6]), ([0.18, 4.7, -0.62], [0.3, 4.9, -0.6]), ([-0.25, 4.35, -0.62], [0.25, 4.42, -0.6])] {
+        part(low, high, 0.0, [25, 25, 30]);
+    }
+    const CLOTH: [[u8; 3]; 5] = [[226, 92, 92], [92, 160, 226], [240, 196, 84], [110, 200, 130], [178, 120, 220]];
+    for (i, id) in crate::wardrobe::layers(look).iter().enumerate() {
+        let grow = 0.05 + i as f32 * 0.07;
+        let rgb = CLOTH[(*id % 5) as usize];
+        part([-1.0, 2.2 + i as f32 * 0.25, -0.5], [1.0, 3.9, 0.5], grow, rgb);
+    }
+    for (i, _) in look.wearing.iter().filter(|a| crate::wardrobe::is_accessory(a.asset_type_id)).enumerate() {
+        let y = 5.2 + i as f32 * 0.24;
+        part([-0.7, y, -0.7], [0.7, y + 0.2, 0.7], 0.0, CLOTH[i % 5]);
+    }
+    Loaded::New {
+        model: Avatar3DModel { triangles, center: [0.0, 2.8, 0.0], scale: 0.3, default_yaw: 0.35, texture_hashes: Vec::new() },
+        textures: Vec::new(),
+        url: String::new(),
+    }
 }
 
 /// Transformed triangle with depth for Painter's algorithm sorting
@@ -889,52 +997,17 @@ pub fn render_avatar_viewport(
     let (rect, resp) = ui.allocate_exact_size(viewport_size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
-    // 1. Studio backdrop gradient
-    let top_col = if dark_mode {
-        Color32::from_rgb(28, 33, 44)
-    } else {
-        // Soft pastel studio warm glow matching example photo
-        Color32::from_rgb(246, 243, 232)
-    };
-    let bot_col = if dark_mode {
-        Color32::from_rgb(14, 17, 24)
-    } else {
-        Color32::from_rgb(230, 233, 242)
-    };
+    // 1. The same glass card as everything else
+    let p = crate::theme::pal(ui);
+    painter.add(crate::ui::glass::card_shape(ui.ctx(), &p, rect, p.corner_radius));
 
-    let stroke = Stroke::new(
-        1.0,
-        if dark_mode {
-            Color32::from_rgb(45, 52, 68)
-        } else {
-            Color32::from_rgb(215, 220, 230)
-        },
-    );
-
-    // Rounded studio viewport frame
-    painter.rect_filled(rect, 14.0, bot_col);
-    painter.rect_stroke(rect, 14.0, stroke, egui::StrokeKind::Inside);
-
-    // Vertical gradient backdrop
-    let mut bg_mesh = egui::Mesh::default();
-    bg_mesh.add_rect_with_uv(
-        rect.shrink(1.0),
-        Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
-        Color32::WHITE,
-    );
-    // Tint vertices for studio gradient
-    if bg_mesh.vertices.len() >= 4 {
-        bg_mesh.vertices[0].color = top_col;
-        bg_mesh.vertices[1].color = top_col;
-        bg_mesh.vertices[2].color = bot_col;
-        bg_mesh.vertices[3].color = bot_col;
-    }
-    painter.add(Shape::Mesh(bg_mesh.into()));
+    let avatar_2d_url = avatar_2d_url.filter(|url| !url.is_empty());
 
     // 2. Soft floor contact shadow under avatar feet
     let shadow_center = Pos2::new(rect.center().x, rect.bottom() - 32.0);
     let shadow_radius = Vec2::new(viewport_size.x * 0.38, 14.0);
-    painter.add(Shape::ellipse_filled(
+    if state.model.is_some() || avatar_2d_url.is_some() {
+        painter.add(Shape::ellipse_filled(
         shadow_center,
         shadow_radius,
         if dark_mode {
@@ -943,32 +1016,42 @@ pub fn render_avatar_viewport(
             Color32::from_black_alpha(35)
         },
     ));
+    }
 
     // 3. Render 3D Model or 2D image
     let has_3d_model = state.model.is_some();
 
-    // Prepare textures if needed
-    for tex in &mut state.textures {
-        if tex.handle.is_none() {
-            tex.handle = Some(ui.ctx().load_texture(
-                format!("rbx_avatar_tex_{}", tex.hash),
-                tex.image.clone(),
-                egui::TextureOptions::LINEAR,
-            ));
+    if let (true, Some(model)) = (state.is_3d, &state.model) {
+        if let Some(gpu) = &mut state.gpu {
+            if !state.uploaded {
+                gpu.load(model, &state.textures);
+                state.textures.iter_mut().for_each(|t| t.pixels = None);
+                state.uploaded = true;
+            }
+            let ppp = ui.ctx().pixels_per_point();
+            let view = View {
+                yaw: state.yaw,
+                pitch: state.pitch,
+                zoom: state.zoom,
+                size: [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32],
+            };
+            if let Some(id) = gpu.picture(view) {
+                let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                painter.image(id, rect, whole, Color32::WHITE);
+            }
+        } else {
+            for tex in &mut state.textures {
+                if let Some(px) = tex.pixels.take() {
+                    let size = [px.width() as usize, px.height() as usize];
+                    tex.handle = Some(ui.ctx().load_texture(
+                        format!("rbx_avatar_tex_{}", tex.hash),
+                        egui::ColorImage::from_rgba_unmultiplied(size, px.as_raw()),
+                        egui::TextureOptions::LINEAR_REPEAT,
+                    ));
+                }
+            }
+            render_avatar_3d_mesh(&painter, model, &state.textures, state.yaw, state.pitch, state.zoom, rect);
         }
-    }
-
-    if state.is_3d && has_3d_model {
-        let model = state.model.as_ref().unwrap();
-        render_avatar_3d_mesh(
-            &painter,
-            model,
-            &state.textures,
-            state.yaw,
-            state.pitch,
-            state.zoom,
-            rect,
-        );
     } else {
         // Fallback to high-resolution 2D avatar preview
         if let Some(url) = avatar_2d_url {
@@ -1046,8 +1129,7 @@ pub fn render_avatar_viewport(
                     let is_2d = !state.is_3d;
                     let btn_2d = egui::Button::new(
                         egui::RichText::new("2D")
-                            .size(11.5)
-                            .strong()
+                            .font(crate::theme::bold(11.5))
                             .color(if is_2d {
                                 Color32::WHITE
                             } else if dark_mode {
@@ -1057,7 +1139,7 @@ pub fn render_avatar_viewport(
                             }),
                     )
                     .fill(if is_2d {
-                        Color32::from_rgb(0, 180, 105)
+                        crate::theme::BLUE
                     } else {
                         Color32::TRANSPARENT
                     })
@@ -1071,8 +1153,7 @@ pub fn render_avatar_viewport(
                     let is_3d = state.is_3d;
                     let btn_3d = egui::Button::new(
                         egui::RichText::new("3D")
-                            .size(11.5)
-                            .strong()
+                            .font(crate::theme::bold(11.5))
                             .color(if is_3d {
                                 Color32::WHITE
                             } else if dark_mode {
@@ -1082,7 +1163,7 @@ pub fn render_avatar_viewport(
                             }),
                     )
                     .fill(if is_3d {
-                        Color32::from_rgb(0, 180, 105)
+                        crate::theme::BLUE
                     } else {
                         Color32::TRANSPARENT
                     })
@@ -1096,9 +1177,8 @@ pub fn render_avatar_viewport(
 
         // Reset camera button ↺
         let reset_btn = egui::Button::new(
-            egui::RichText::new("↺")
-                .size(15.0)
-                .strong()
+            egui::RichText::new("Reset")
+                .font(crate::theme::bold(11.5))
                 .color(if dark_mode {
                     Color32::from_rgb(210, 220, 240)
                 } else {
@@ -1141,8 +1221,8 @@ pub fn render_avatar_viewport(
             .inner_margin(4)
             .show(&mut ui_loading, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("3D").size(11.0).strong());
+                    crate::ui::widgets::loader(ui, 16.0);
+                    ui.label(egui::RichText::new("3D").font(crate::theme::bold(11.0)));
                 });
             });
     } else if state.model.is_none() && state.err.is_some() {
@@ -1151,17 +1231,9 @@ pub fn render_avatar_viewport(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_size(retry_pos, Vec2::new(84.0, 28.0))),
         );
-        let retry_btn = egui::Button::new(
-            egui::RichText::new("Retry 3D")
-                .size(11.0)
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(Color32::from_rgb(200, 110, 40))
-        .corner_radius(12)
-        .min_size(Vec2::new(80.0, 24.0));
         let hover = state.err.as_deref().unwrap_or("Retry 3D preview");
-        if ui_retry.add(retry_btn).on_hover_text(hover).clicked() {
+        use crate::ui::widgets::{pill, Fill};
+        if pill(&mut ui_retry, None, "Retry 3D", Fill::Glass, 28.0).on_hover_text(hover).clicked() {
             retry_clicked = true;
         }
     }

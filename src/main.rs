@@ -4,27 +4,37 @@ mod api;
 mod app;
 mod auth;
 mod avatar_3d;
+mod avatar_gpu;
+mod cache;
 mod discord_rpc;
 mod fastflags;
 mod graphics;
+mod images;
+mod overlay;
+mod pace;
 mod roblox_process;
+mod layout;
+mod robux;
+mod servers;
 mod telemetry;
 mod theme;
 mod tray;
 mod types;
 mod ui;
 mod updater;
+mod wardrobe;
 mod video_preview;
 
 use std::env;
 
 use eframe::egui;
 
-use app::RustBlox;
+use app::{DxmApp, StartupArt};
 use auth::log;
 use roblox_process::launch_from_uri;
 
 fn main() -> eframe::Result<()> {
+    auth::import_legacy_profile();
     graphics::install_panic_and_log_hook();
     let args: Vec<String> = env::args().collect();
     if updater::try_run_quiet_apply_cli(&args) {
@@ -50,12 +60,13 @@ fn main() -> eframe::Result<()> {
 
     let boot_settings = auth::load_settings();
     let start_in_tray = tray::should_start_in_tray(&args, boot_settings.tray_enabled);
-    if !start_in_tray && boot_settings.tray_enabled && tray::try_focus_existing_instance() {
+    if !app::DEMO && !start_in_tray && boot_settings.tray_enabled && tray::try_focus_existing_instance() {
         return Ok(());
     }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1200.0, 780.0])
+        .with_decorations(boot_settings.native_frame)
         .with_min_inner_size([760.0, 520.0]);
     if start_in_tray {
         viewport = viewport.with_visible(false);
@@ -67,9 +78,14 @@ fn main() -> eframe::Result<()> {
         viewport,
         ..Default::default()
     };
-    let res = graphics::run_native_with_fallback("rustblox", options, &args, move |cc| {
+    let art = std::sync::Mutex::new(Some(std::thread::spawn(StartupArt::load)));
+    let res = graphics::run_native_with_fallback("DXMproject", options, &args, move |cc| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        Ok(Box::new(RustBlox::new(cc, start_in_tray)))
+        ui::frame::round_corners(cc);
+        // Taken by the first attempt; a retry on another graphics backend loads its own.
+        let job = art.lock().ok().and_then(|mut a| a.take());
+        let art = job.and_then(|j| j.join().ok()).unwrap_or_else(StartupArt::load);
+        Ok(Box::new(DxmApp::new(cc, start_in_tray, art)))
     });
     if let Err(ref e) = res {
         log(&format!("Startup aborted: {e}"));
@@ -146,13 +162,13 @@ mod tests {
     #[test]
     fn extracts_roblox_player_exe_from_registry_command() {
         let dir = std::env::temp_dir().join(format!(
-            "rustblox_player_cmd_test_{}",
+            "dxmproject_player_cmd_test_{}",
             std::process::id()
         ));
         let spaced = dir.join("Roblox Player");
         let _ = std::fs::create_dir_all(&spaced);
         let exe = spaced.join("RobloxPlayerBeta.exe");
-        let other = spaced.join("rustblox.exe");
+        let other = spaced.join("dxmproject.exe");
         std::fs::write(&exe, b"mz").expect("create test player exe");
         std::fs::write(&other, b"mz").expect("create test non-player exe");
 

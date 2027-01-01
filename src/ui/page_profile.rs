@@ -1,13 +1,13 @@
-﻿use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 
-use crate::app::RustBlox;
+use crate::app::DxmApp;
 use crate::theme::{
     accent_color, card_frame_colored, compact, pal, BLUE, GREEN, ORANGE, RED,
 };
 use crate::types::{Action, FriendProfile, Page, User};
 use crate::ui::widgets::*;
 
-impl RustBlox {
+impl DxmApp {
     fn render_profile_view(
         &mut self,
         ui: &mut egui::Ui,
@@ -38,7 +38,7 @@ impl RustBlox {
                     let p = pal(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new("Creations").size(16.5).strong());
+                        ui.label(RichText::new("Creations").font(crate::theme::bold(16.5)));
                         ui.label(
                             RichText::new(format!("{}", profile.experiences.len()))
                                 .size(12.5)
@@ -47,7 +47,7 @@ impl RustBlox {
                     });
                     ui.add_space(8.0);
                     let preview = self.current_card_preview();
-                    wide_grid_with_width(ui, &profile.experiences, &self.wide, preview, 220.0, acts);
+                    wide_grid(ui, &profile.experiences, &self.wide, preview, acts);
                 }
 
                 ui.add_space(28.0);
@@ -63,7 +63,7 @@ impl RustBlox {
         acts: &mut Vec<Action>,
     ) {
         let p = pal(ui);
-        card_frame_colored(20, p.profile_card_bg, p.profile_border).show(ui, |ui| {
+        card_frame_colored(ui, 20, p.profile_card_bg, p.profile_border).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 22.0;
@@ -79,7 +79,7 @@ impl RustBlox {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(RichText::new(&profile.user.display).size(24.0).strong());
+                            ui.label(RichText::new(&profile.user.display).font(crate::theme::bold(24.0)));
                             if profile.verified || profile.user.verified {
                                 verified_badge_tip(ui, 17.0, "Verified Account");
                             }
@@ -136,15 +136,14 @@ impl RustBlox {
                             egui::Frame::new()
                                 .fill(p.surface_bg)
                                 .stroke(egui::Stroke::new(1.0, p.profile_border))
-                                .corner_radius(10)
+                                .corner_radius(14)
                                 .inner_margin(egui::Margin::symmetric(12, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         ui.label(
                                             RichText::new(compact(count))
-                                                .size(13.5)
-                                                .strong()
+                                                .font(crate::theme::bold(13.5))
                                                 .color(p.text),
                                         );
                                         ui.label(
@@ -243,7 +242,7 @@ impl RustBlox {
         let more_btn = egui::Button::new(RichText::new("•••").size(12.0).color(p.text))
             .fill(p.surface_bg)
             .stroke(egui::Stroke::new(1.0, p.border))
-            .corner_radius(8)
+            .corner_radius(14)
             .min_size(egui::vec2(32.0, 30.0));
         let more_resp = ui
             .add(more_btn)
@@ -268,7 +267,7 @@ impl RustBlox {
             let edit_btn = egui::Button::new(RichText::new(edit_label).size(12.5).color(p.text))
                 .fill(p.surface_bg)
                 .stroke(egui::Stroke::new(1.0, p.border))
-                .corner_radius(8)
+                .corner_radius(14)
                 .min_size(egui::vec2(0.0, 30.0));
             if ui
                 .add(edit_btn)
@@ -283,12 +282,11 @@ impl RustBlox {
 
             let avatar_btn = egui::Button::new(
                 RichText::new("Customize Avatar")
-                    .size(12.5)
-                    .strong()
+                    .font(crate::theme::bold(12.5))
                     .color(Color32::WHITE),
             )
             .fill(BLUE)
-            .corner_radius(8)
+            .corner_radius(14)
             .min_size(egui::vec2(0.0, 30.0));
             if ui
                 .add(avatar_btn)
@@ -305,27 +303,27 @@ impl RustBlox {
                 egui::Frame::new()
                     .fill(p.surface_bg)
                     .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(8)
+                    .corner_radius(14)
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Friends").size(12.5).strong().color(GREEN));
+                        ui.label(RichText::new("Friends").font(crate::theme::bold(12.5)).color(GREEN));
                     });
             } else if is_sent {
                 egui::Frame::new()
                     .fill(p.surface_bg)
                     .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(8)
+                    .corner_radius(14)
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.label(RichText::new("Request Sent").size(12.5).color(p.muted));
                     });
             } else {
                 let add_btn = egui::Button::new(
-                    RichText::new("Add Friend").size(12.5).strong().color(p.text),
+                    RichText::new("Add Friend").font(crate::theme::bold(12.5)).color(p.text),
                 )
                 .fill(p.surface_bg)
                 .stroke(egui::Stroke::new(1.0, p.border))
-                .corner_radius(8)
+                .corner_radius(14)
                 .min_size(egui::vec2(0.0, 30.0));
                 if ui
                     .add(add_btn)
@@ -341,16 +339,14 @@ impl RustBlox {
 
             if let Some(pid) = profile.user.place_id {
                 let join_btn = egui::Button::image_and_text(
-                    egui::Image::new(egui::include_image!("../../assets/icon_play.png"))
-                        .fit_to_exact_size(egui::vec2(12.0, 12.0))
+                    crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Play, 16.2)
                         .tint(Color32::WHITE),
                     RichText::new("Join Game")
-                        .size(12.5)
-                        .strong()
+                        .font(crate::theme::bold(12.5))
                         .color(Color32::WHITE),
                 )
-                .fill(GREEN)
-                .corner_radius(8)
+                .fill(BLUE)
+                .corner_radius(14)
                 .min_size(egui::vec2(0.0, 30.0));
                 if ui
                     .add(join_btn)
@@ -412,12 +408,12 @@ impl RustBlox {
                 egui::Frame::new()
                     .fill(p.surface_bg)
                     .stroke(egui::Stroke::new(1.2, p.text_border))
-                    .corner_radius(8)
+                    .corner_radius(14)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.profile_edit_bio)
-                                .frame(egui::Frame::NONE)
+                                .frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER)
                                 .desired_width(ui.available_width())
                                 .desired_rows(3)
                                 .hint_text("Write something about yourself..."),
@@ -432,12 +428,11 @@ impl RustBlox {
                     };
                     let save_btn = egui::Button::new(
                         RichText::new(save_label)
-                            .size(12.5)
-                            .strong()
+                            .font(crate::theme::bold(12.5))
                             .color(Color32::WHITE),
                     )
                     .fill(BLUE)
-                    .corner_radius(8);
+                    .corner_radius(14);
                     if ui
                         .add_enabled(!self.profile_saving_bio, save_btn)
                         .clicked()
@@ -448,7 +443,7 @@ impl RustBlox {
                         egui::Button::new(RichText::new("Cancel").size(12.5).color(p.text))
                             .fill(p.surface_bg)
                             .stroke(egui::Stroke::new(1.0, p.border))
-                            .corner_radius(8);
+                            .corner_radius(14);
                     if ui.add(cancel_btn).clicked() {
                         self.profile_editing = false;
                     }
@@ -491,7 +486,7 @@ impl RustBlox {
                 if ui
                     .add(
                         egui::Label::new(
-                            RichText::new(link_text).size(12.0).strong().color(BLUE),
+                            RichText::new(link_text).font(crate::theme::bold(12.0)).color(BLUE),
                         )
                         .sense(Sense::click()),
                     )
@@ -525,11 +520,11 @@ impl RustBlox {
         ui.horizontal(|ui| {
             let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
             ui.painter().circle_filled(dot_rect.center(), 4.5, GREEN);
-            ui.label(RichText::new("Currently Playing").size(16.5).strong());
+            ui.label(RichText::new("Currently Playing").font(crate::theme::bold(16.5)));
         });
         ui.add_space(6.0);
 
-        card_frame_colored(14, p.profile_card_bg, p.profile_border).show(ui, |ui| {
+        card_frame_colored(ui, 14, p.profile_card_bg, p.profile_border).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -547,7 +542,7 @@ impl RustBlox {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let title = ui
                         .add(
-                            egui::Label::new(RichText::new(&game.name).size(16.5).strong())
+                            egui::Label::new(RichText::new(&game.name).font(crate::theme::bold(16.5)))
                                 .sense(Sense::click())
                                 .wrap(),
                         )
@@ -572,16 +567,14 @@ impl RustBlox {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(pid) = profile.user.place_id {
                         let join_btn = egui::Button::image_and_text(
-                            egui::Image::new(egui::include_image!("../../assets/icon_play.png"))
-                                .fit_to_exact_size(egui::vec2(13.0, 13.0))
+                            crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Play, 17.6)
                                 .tint(Color32::WHITE),
                             RichText::new("Join")
-                                .size(13.5)
-                                .strong()
+                                .font(crate::theme::bold(13.5))
                                 .color(Color32::WHITE),
                         )
-                        .fill(GREEN)
-                        .corner_radius(10)
+                        .fill(BLUE)
+                        .corner_radius(14)
                         .min_size(egui::vec2(92.0, 36.0));
                         if ui
                             .add(join_btn)
@@ -612,7 +605,7 @@ impl RustBlox {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("Currently Wearing").size(16.5).strong());
+            ui.label(RichText::new("Currently Wearing").font(crate::theme::bold(16.5)));
             if !profile.currently_wearing.is_empty() {
                 ui.label(
                     RichText::new(format!("{}", profile.currently_wearing.len()))
@@ -624,7 +617,7 @@ impl RustBlox {
         ui.add_space(8.0);
 
         if profile.currently_wearing.is_empty() {
-            card_frame_colored(16, p.profile_card_bg, p.profile_border).show(ui, |ui| {
+            card_frame_colored(ui, 16, p.profile_card_bg, p.profile_border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Not wearing any visible items.")
@@ -652,7 +645,7 @@ impl RustBlox {
                         };
                         ui.painter().rect(
                             card_rect,
-                            CornerRadius::same(12),
+                            CornerRadius::same(18),
                             p.profile_card_bg,
                             egui::Stroke::new(if hovered { 1.5 } else { 1.0 }, border_color),
                             egui::StrokeKind::Inside,
@@ -666,7 +659,7 @@ impl RustBlox {
                             .rect_filled(thumb_rect, CornerRadius::same(8), p.surface_bg);
                         if !item.thumb.is_empty() {
                             egui::Image::new(&item.thumb)
-                                .corner_radius(8)
+                                .corner_radius(14)
                                 .paint_at(ui, thumb_rect.shrink(3.0));
                         }
 
@@ -674,15 +667,14 @@ impl RustBlox {
                             egui::pos2(card_rect.left() + 10.0, thumb_rect.bottom() + 8.0),
                             egui::pos2(card_rect.right() - 10.0, card_rect.bottom() - 8.0),
                         );
-                        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+                        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         body_ui.set_width(body_rect.width());
                         body_ui.spacing_mut().item_spacing.y = 2.0;
 
                         body_ui.add(
                             egui::Label::new(
                                 RichText::new(&item.name)
-                                    .size(12.5)
-                                    .strong()
+                                    .font(crate::theme::bold(12.5))
                                     .color(p.text),
                             )
                             .truncate(),
@@ -702,23 +694,22 @@ impl RustBlox {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 let (ic_rect, _) =
                                     ui.allocate_exact_size(egui::vec2(12.0, 13.0), Sense::hover());
-                                draw_robux_icon(ui.painter(), ic_rect.center(), 12.0, rb_gold);
+                                draw_robux_icon(ui, ic_rect.center(), 12.0, rb_gold);
                                 ui.label(
                                     RichText::new(crate::api::format_commas(pr))
-                                        .size(11.5)
-                                        .strong()
+                                        .font(crate::theme::bold(11.5))
                                         .color(p.text),
                                 );
                             });
                         } else {
-                            body_ui.label(RichText::new("Free").size(11.5).strong().color(GREEN));
+                            body_ui.label(RichText::new("Free").font(crate::theme::bold(11.5)).color(GREEN));
                         }
 
                         let resp = resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_ui(|ui| {
                                 ui.set_max_width(240.0);
-                                ui.label(RichText::new(&item.name).size(13.0).strong());
+                                ui.label(RichText::new(&item.name).font(crate::theme::bold(13.0)));
                                 ui.label(
                                     RichText::new(&item.asset_type_name)
                                         .size(11.5)
@@ -744,8 +735,7 @@ impl RustBlox {
                                             egui::vec2(12.0, 12.0),
                                             Sense::hover(),
                                         );
-                                        draw_robux_icon(
-                                            ui.painter(),
+                                        draw_robux_icon(ui,
                                             ic_rect.center(),
                                             12.0,
                                             rb_gold,
@@ -779,7 +769,7 @@ impl RustBlox {
         let p = pal(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new(title).size(16.5).strong());
+            ui.label(RichText::new(title).font(crate::theme::bold(16.5)));
             if count > 0 {
                 ui.label(RichText::new(format!("{count}")).size(12.5).color(p.muted));
             }
@@ -797,7 +787,7 @@ impl RustBlox {
         Self::render_profile_section_header(ui, "Favorites", profile.favorites.len());
 
         if profile.favorites.is_empty() {
-            card_frame_colored(16, p.profile_card_bg, p.profile_border).show(ui, |ui| {
+            card_frame_colored(ui, 16, p.profile_card_bg, p.profile_border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("No public favorite experiences visible.")
@@ -809,7 +799,7 @@ impl RustBlox {
         }
 
         let preview = self.current_card_preview();
-        wide_grid_with_width(ui, &profile.favorites, &self.wide, preview, 220.0, acts);
+        wide_grid(ui, &profile.favorites, &self.wide, preview, acts);
     }
 
     fn render_profile_badges_section(
@@ -822,7 +812,7 @@ impl RustBlox {
         Self::render_profile_section_header(ui, "Badges", profile.badges.len());
 
         if profile.badges.is_empty() {
-            card_frame_colored(16, p.profile_card_bg, p.profile_border).show(ui, |ui| {
+            card_frame_colored(ui, 16, p.profile_card_bg, p.profile_border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("No public badges visible.")
@@ -850,7 +840,7 @@ impl RustBlox {
                         };
                         ui.painter().rect(
                             card_rect,
-                            CornerRadius::same(12),
+                            CornerRadius::same(18),
                             p.profile_card_bg,
                             egui::Stroke::new(if hovered { 1.5 } else { 1.0 }, border_color),
                             egui::StrokeKind::Inside,
@@ -875,7 +865,7 @@ impl RustBlox {
                             egui::pos2(card_rect.left() + 10.0, card_rect.top() + 114.0),
                             egui::pos2(card_rect.right() - 10.0, card_rect.bottom() - 8.0),
                         );
-                        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+                        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         body_ui.set_width(body_rect.width());
                         body_ui.spacing_mut().item_spacing.y = 3.0;
 
@@ -883,8 +873,7 @@ impl RustBlox {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&badge.name)
-                                        .size(12.5)
-                                        .strong()
+                                        .font(crate::theme::bold(12.5))
                                         .color(p.text),
                                 )
                                 .truncate(),
@@ -901,7 +890,7 @@ impl RustBlox {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_ui(|ui| {
                                 ui.set_max_width(240.0);
-                                ui.label(RichText::new(&badge.name).size(13.0).strong());
+                                ui.label(RichText::new(&badge.name).font(crate::theme::bold(13.0)));
                                 if !badge.description.is_empty() {
                                     ui.add_space(2.0);
                                     ui.add(
@@ -950,7 +939,7 @@ impl RustBlox {
             let p = pal(ui);
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
-                ui.spinner();
+                crate::ui::widgets::loader(ui, 16.0);
                 ui.add_space(10.0);
                 ui.label(RichText::new("Loading your profile...").size(14.0).color(p.muted));
             });
@@ -979,14 +968,13 @@ impl RustBlox {
     pub fn page_friend(&mut self, ui: &mut egui::Ui, u: &User, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let back_btn = egui::Button::image_and_text(
-            egui::Image::new(egui::include_image!("../../assets/icon_arrow_left.png"))
-                .fit_to_exact_size(egui::vec2(14.0, 14.0))
+            crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Back, 18.9)
                 .tint(p.text),
             RichText::new("Back").size(13.0).color(p.text),
         )
         .fill(p.surface_bg)
         .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(8);
+        .corner_radius(14);
         if ui
             .add(back_btn)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1006,7 +994,7 @@ impl RustBlox {
         } else if self.friend_loading {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
-                ui.spinner();
+                crate::ui::widgets::loader(ui, 16.0);
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(format!("Loading {}'s profile...", u.display))
@@ -1042,7 +1030,7 @@ fn render_presence_pill(ui: &mut egui::Ui, profile: &FriendProfile) {
     egui::Frame::new()
         .fill(p.surface_bg)
         .stroke(egui::Stroke::new(1.0, p.profile_border))
-        .corner_radius(10)
+        .corner_radius(14)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {

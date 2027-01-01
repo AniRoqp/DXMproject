@@ -1,9 +1,10 @@
 use std::fs;
 use std::sync::Arc;
-use eframe::egui::{self, Color32, CornerRadius, Sense};
+use eframe::egui::{self, Color32, CornerRadius};
+use crate::ui::glass::Card;
 use crate::types::{BgMode, Settings, TextColorMode};
 
-const THEME_PALETTE_KEY: &str = "rustblox_theme_palette";
+const THEME_PALETTE_KEY: &str = "dxmproject_theme_palette";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -28,6 +29,10 @@ pub struct Palette {
     pub glass_edition: bool,
     pub glass_highlight: f32,
     pub corner_radius: u8,
+    /// Fill for popups and dialogs, which sit on top of other content.
+    pub window_bg: Color32,
+    /// Draw cards as lit glass over the wave wallpaper instead of flat fills.
+    pub liquid: bool,
 }
 
 fn mix_color(a: Color32, b: [u8; 3], t: f32, alpha: u8) -> Color32 {
@@ -61,36 +66,39 @@ fn harmonize_auto_border(bg_rgb: [u8; 3], dark: bool) -> Color32 {
 impl Palette {
     pub fn of(dark: bool) -> Self {
         if dark {
-            let border = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
-            let card_bg = Color32::from_rgb(25, 28, 35);
+            let border = Color32::from_rgba_unmultiplied(255, 255, 255, 23);
+            // Flat stand-in for the glass sheet, for frames that can't be textured.
+            let card_bg = Color32::from_rgba_unmultiplied(38, 43, 53, 128);
             Self {
-                bg: Color32::from_rgb(17, 19, 24),
+                bg: Color32::from_rgb(5, 7, 11),
                 card_bg,
-                surface_bg: Color32::from_rgb(33, 37, 46),
+                surface_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
                 border,
                 profile_border: border,
                 profile_card_bg: card_bg,
                 friends_border: border,
                 friends_card_bg: card_bg,
                 games_border: border,
-                text_border: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                text: Color32::from_rgb(240, 242, 245),
-                muted: Color32::from_rgb(156, 163, 175),
-                placeholder: Color32::from_rgb(38, 42, 51),
-                selected_bg: Color32::from_rgb(44, 49, 60),
-                hover_bg: Color32::from_rgb(31, 35, 43),
-                extreme_bg: Color32::from_rgb(26, 29, 36),
-                widget_inactive: Color32::from_rgb(40, 45, 55),
-                widget_hovered: Color32::from_rgb(56, 62, 75),
+                text_border: Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+                text: Color32::from_rgb(244, 246, 250),
+                muted: Color32::from_rgb(169, 177, 192),
+                placeholder: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                selected_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 43),
+                hover_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                extreme_bg: Color32::from_rgba_unmultiplied(3, 6, 12, 128),
+                widget_inactive: Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+                widget_hovered: Color32::from_rgba_unmultiplied(255, 255, 255, 46),
                 glass_edition: false,
                 glass_highlight: 0.0,
-                corner_radius: 12,
+                corner_radius: 24,
+                window_bg: Color32::from_rgb(29, 36, 49),
+                liquid: true,
             }
         } else {
-            let border = Color32::from_rgb(220, 224, 232);
-            let card_bg = Color32::from_rgb(248, 249, 250);
+            let border = Color32::from_rgb(217, 224, 236);
+            let card_bg = Color32::from_rgb(255, 255, 255);
             Self {
-                bg: Color32::from_rgb(255, 255, 255),
+                bg: Color32::from_rgb(238, 242, 249),
                 card_bg,
                 surface_bg: Color32::from_rgb(241, 243, 245),
                 border,
@@ -110,7 +118,9 @@ impl Palette {
                 widget_hovered: Color32::from_rgb(222, 226, 230),
                 glass_edition: false,
                 glass_highlight: 0.0,
-                corner_radius: 12,
+                corner_radius: 24,
+                window_bg: Color32::WHITE,
+                liquid: false,
             }
         }
     }
@@ -119,7 +129,7 @@ impl Palette {
         let dark = effective_dark_mode(settings);
         let text = effective_text_color(settings);
         let custom_bg = settings.bg_mode != BgMode::ThemeDefault;
-        let radius = settings.corner_roundness.clamp(6, 22);
+        let radius = settings.corner_roundness.clamp(6, 28);
         let muted = Color32::from_rgba_unmultiplied(
             text.r(),
             text.g(),
@@ -130,12 +140,9 @@ impl Palette {
         let mut p = if !custom_bg {
             let mut base = Palette::of(dark);
             base.text = text;
-            base.muted = Color32::from_rgba_unmultiplied(
-                text.r(),
-                text.g(),
-                text.b(),
-                if dark { 185 } else { 172 },
-            );
+            if settings.text_mode == TextColorMode::Green {
+                base.muted = text.gamma_multiply(0.72);
+            }
             base
         } else if settings.bg_mode == BgMode::SolidColor {
             let bg_rgb = settings.bg_color;
@@ -191,6 +198,8 @@ impl Palette {
                 glass_edition: false,
                 glass_highlight: 0.0,
                 corner_radius: radius,
+                window_bg: if dark { Color32::from_rgb(29, 36, 49) } else { Color32::WHITE },
+                liquid: dark && settings.bg_mode == BgMode::Wallpaper,
             }
         } else if dark {
             let border = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
@@ -217,6 +226,8 @@ impl Palette {
                 glass_edition: false,
                 glass_highlight: 0.0,
                 corner_radius: radius,
+                window_bg: if dark { Color32::from_rgb(29, 36, 49) } else { Color32::WHITE },
+                liquid: dark && settings.bg_mode == BgMode::Wallpaper,
             }
         } else {
             let border = Color32::from_rgba_unmultiplied(16, 19, 26, 42);
@@ -243,6 +254,8 @@ impl Palette {
                 glass_edition: false,
                 glass_highlight: 0.0,
                 corner_radius: radius,
+                window_bg: if dark { Color32::from_rgb(29, 36, 49) } else { Color32::WHITE },
+                liquid: dark && settings.bg_mode == BgMode::Wallpaper,
             }
         };
 
@@ -326,6 +339,7 @@ impl Palette {
             p.profile_card_bg = p.card_bg;
             p.friends_card_bg = p.card_bg;
             p.glass_edition = true;
+            p.liquid = false;
             p.glass_highlight = highlight;
             p.corner_radius = radius;
         } else {
@@ -366,10 +380,15 @@ pub fn pal(ui: &egui::Ui) -> Palette {
         .unwrap_or_else(|| Palette::of(ui.visuals().dark_mode))
 }
 
-pub const GREEN: Color32 = Color32::from_rgb(0, 176, 111);
-pub const BLUE: Color32 = Color32::from_rgb(0, 162, 255);
-pub const ORANGE: Color32 = Color32::from_rgb(246, 136, 2);
-pub const RED: Color32 = Color32::from_rgb(210, 50, 50);
+pub const GREEN: Color32 = Color32::from_rgb(50, 215, 96);
+pub const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+pub const ORANGE: Color32 = Color32::from_rgb(255, 179, 64);
+pub const RED: Color32 = Color32::from_rgb(255, 105, 97);
+
+/// Semibold face, for anything that has to stand out.
+pub fn bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("Bold".into()))
+}
 
 pub fn compact(n: u64) -> String {
     let (v, s) = if n >= 1_000_000 {
@@ -398,105 +417,40 @@ pub fn crisp_font_tweak() -> egui::FontTweak {
     }
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let tweak = crisp_font_tweak();
-
-    if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\segoeui.ttf")
-        .or_else(|_| fs::read(r"C:\Windows\Fonts\arial.ttf"))
-    {
-        let mut data = egui::FontData::from_owned(bytes);
-        data.tweak = tweak.clone();
-        fonts.font_data.insert("segoe_ui".to_owned(), Arc::new(data));
-        if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            prop.insert(0, "segoe_ui".to_owned());
-        }
-    }
-
-    if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
-        let mut data = egui::FontData::from_owned(bytes);
-        data.tweak = tweak.clone();
-        fonts.font_data.insert("segoe_sym".to_owned(), Arc::new(data));
-        if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            let pos = usize::from(prop.first().is_some_and(|s| s == "segoe_ui"));
-            prop.insert(pos, "segoe_sym".to_owned());
-        }
-    }
-
-    let bold_bytes = fs::read(r"C:\Windows\Fonts\segoeuib.ttf")
-        .or_else(|_| fs::read(r"C:\Windows\Fonts\arialbd.ttf"));
-    let mut bold_chain = Vec::new();
-    if let Ok(bytes) = bold_bytes {
-        let mut data = egui::FontData::from_owned(bytes);
-        data.tweak = tweak.clone();
-        fonts.font_data.insert("segoe_bold".to_owned(), Arc::new(data));
-        bold_chain.push("segoe_bold".to_owned());
-    }
-    if fonts.font_data.contains_key("segoe_sym") {
-        bold_chain.push("segoe_sym".to_owned());
-    }
-    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
-        bold_chain.extend(prop.iter().cloned());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("Bold".into()), bold_chain);
-
-    let logo_bytes = fs::read(r"C:\Windows\Fonts\seguibl.ttf")
-        .or_else(|_| fs::read(r"C:\Windows\Fonts\ariblk.ttf"))
-        .or_else(|_| fs::read(r"C:\Windows\Fonts\segoeuib.ttf"));
-    let mut logo_chain = Vec::new();
-    if let Ok(bytes) = logo_bytes {
-        let mut data = egui::FontData::from_owned(bytes);
-        data.tweak = tweak;
-        fonts.font_data.insert("logo_black".to_owned(), Arc::new(data));
-        logo_chain.push("logo_black".to_owned());
-    }
-    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
-        logo_chain.extend(prop.iter().cloned());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("LogoBlack".into()), logo_chain);
-
-    ctx.set_fonts(fonts);
+/// Font files read from Windows, for the scripts and symbols the embedded faces don't cover.
+pub fn read_system_fonts() -> Vec<(&'static str, Vec<u8>)> {
+    ["segoeui.ttf", "seguisym.ttf"]
+        .into_iter()
+        .filter_map(|name| Some((name, fs::read(format!(r"C:\Windows\Fonts\{name}")).ok()?)))
+        .collect()
 }
 
-pub fn brand_title(ui: &mut egui::Ui, size: f32, clickable: bool) -> egui::Response {
-    let mut job = egui::text::LayoutJob::default();
-    let font_id = egui::FontId::new(size, egui::FontFamily::Name("LogoBlack".into()));
-    let rust_red = Color32::from_rgb(220, 34, 34);
-    let blox_color = if ui.visuals().dark_mode {
-        Color32::WHITE
-    } else {
-        Color32::BLACK
+pub static INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+
+pub fn install_fonts(ctx: &egui::Context, system: Vec<(&'static str, Vec<u8>)>) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |name: &str, mut data: egui::FontData| {
+        data.tweak = crisp_font_tweak();
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        name.to_owned()
     };
-    job.append(
-        "RUST",
-        0.0,
-        egui::TextFormat {
-            font_id: font_id.clone(),
-            color: rust_red,
-            ..Default::default()
-        },
-    );
-    job.append(
-        "BLOX",
-        0.0,
-        egui::TextFormat {
-            font_id,
-            color: blox_color,
-            ..Default::default()
-        },
-    );
-    let r = ui.add(
-        egui::Label::new(job).sense(if clickable { Sense::click() } else { Sense::hover() }),
-    );
-    if clickable {
-        r.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        r
-    }
+    let regular = [
+        add("inter", egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))),
+        add("thai", egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansThai-Regular.ttf"))),
+    ];
+    let semibold = [
+        add("inter_sb", egui::FontData::from_static(INTER_SEMIBOLD)),
+        add("thai_sb", egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansThai-SemiBold.ttf"))),
+    ];
+    let fallback: Vec<String> = system
+        .into_iter()
+        .map(|(name, bytes)| add(name, egui::FontData::from_owned(bytes)))
+        .collect();
+    let stock = fonts.families[&egui::FontFamily::Proportional].clone();
+    let chain = |faces: [String; 2]| faces.into_iter().chain(fallback.iter().cloned()).chain(stock.iter().cloned()).collect();
+    fonts.families.insert(egui::FontFamily::Proportional, chain(regular));
+    fonts.families.insert(egui::FontFamily::Name("Bold".into()), chain(semibold));
+    ctx.set_fonts(fonts);
 }
 
 fn relative_luminance(rgb: [u8; 3]) -> f32 {
@@ -517,7 +471,7 @@ pub fn is_dark_color(rgb: [u8; 3]) -> bool {
     if rgb[0] > rgb[1].saturating_add(35) {
         lum < 0.28
     } else {
-        lum < 0.20
+        lum < 0.26
     }
 }
 
@@ -545,48 +499,6 @@ pub fn effective_text_color(settings: &Settings) -> Color32 {
                 }
             } else {
                 Palette::of(dark).text
-            }
-        }
-    }
-}
-
-pub fn panel_chrome_fill(ui: &egui::Ui, settings: &Settings) -> Color32 {
-    let dark = effective_dark_mode(settings);
-    if settings.glass_edition {
-        let alpha = (settings.glass_opacity.clamp(0.20, 0.92) * 145.0 + 36.0)
-            .round()
-            .clamp(44.0, 212.0) as u8;
-        return match settings.bg_mode {
-            BgMode::SolidColor => {
-                if dark {
-                    mix_color(Color32::from_rgb(18, 20, 25), settings.bg_color, 0.16, alpha)
-                } else {
-                    mix_color(Color32::from_rgb(255, 255, 255), settings.bg_color, 0.10, alpha)
-                }
-            }
-            BgMode::ThemeDefault | BgMode::Wallpaper => {
-                if dark {
-                    Color32::from_rgba_unmultiplied(20, 22, 27, alpha)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
-                }
-            }
-        };
-    }
-    match settings.bg_mode {
-        BgMode::ThemeDefault => pal(ui).bg,
-        BgMode::SolidColor => {
-            if dark {
-                mix_color(Color32::from_rgb(13, 15, 21), settings.bg_color, 0.16, 200)
-            } else {
-                mix_color(Color32::from_rgb(255, 255, 255), settings.bg_color, 0.12, 214)
-            }
-        }
-        BgMode::Wallpaper => {
-            if dark {
-                Color32::from_rgba_unmultiplied(15, 18, 24, 194)
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 206)
             }
         }
     }
@@ -674,8 +586,6 @@ pub fn theme_accent(settings: &Settings) -> Color32 {
     }
     if settings.text_mode == TextColorMode::Green {
         GREEN
-    } else if dark {
-        GREEN
     } else {
         BLUE
     }
@@ -700,11 +610,13 @@ pub fn apply_theme(ctx: &egui::Context, settings: &Settings) {
     } else {
         egui::Visuals::light()
     };
-    v.panel_fill = if custom_bg {
+    v.panel_fill = if custom_bg || p.liquid {
         Color32::TRANSPARENT
     } else {
         p.bg
     };
+    // The stock spinner redraws the window at full speed for as long as any image is loading.
+    v.image_loading_spinners = false;
     v.window_fill = if settings.glass_edition {
         Color32::from_rgba_unmultiplied(
             p.card_bg.r(),
@@ -719,14 +631,17 @@ pub fn apply_theme(ctx: &egui::Context, settings: &Settings) {
             mix_color(Color32::from_rgb(252, 253, 255), settings.bg_color, 0.08, 246)
         }
     } else {
-        p.bg
+        p.window_bg
     };
     v.extreme_bg_color = p.extreme_bg;
     v.faint_bg_color = p.card_bg;
     v.override_text_color = Some(text_color);
     v.text_options.font_hinting = true;
     v.text_options.subpixel_binning = false;
-    v.window_corner_radius = CornerRadius::same(p.corner_radius);
+    v.menu_corner_radius = CornerRadius::same(18);
+    v.handle_shape = egui::style::HandleShape::Circle;
+    v.slider_trailing_fill = true;
+    v.window_corner_radius = CornerRadius::same(p.corner_radius.min(20));
     v.window_stroke = egui::Stroke::new(1.0, p.border);
     if settings.glass_edition {
         v.window_shadow = egui::Shadow {
@@ -737,7 +652,7 @@ pub fn apply_theme(ctx: &egui::Context, settings: &Settings) {
         };
     }
 
-    let r8 = CornerRadius::same(p.corner_radius.saturating_sub(4).clamp(6, 16));
+    let r8 = CornerRadius::same(p.corner_radius.saturating_sub(4).clamp(6, 14));
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border);
     v.widgets.noninteractive.corner_radius = r8;
     v.widgets.noninteractive.fg_stroke.color = text_color;
@@ -773,44 +688,39 @@ pub fn apply_theme(ctx: &egui::Context, settings: &Settings) {
     ctx.set_theme(theme);
     ctx.style_mut_of(theme, |s| {
         s.visuals = v;
+        for (style, font) in [
+            (egui::TextStyle::Body, egui::FontId::proportional(14.0)),
+            (egui::TextStyle::Button, bold(13.0)),
+            (egui::TextStyle::Heading, bold(22.0)),
+            (egui::TextStyle::Small, egui::FontId::proportional(12.0)),
+        ] {
+            s.text_styles.insert(style, font);
+        }
         s.animation_time = 0.16;
         s.spacing.button_padding = egui::vec2(14.0, 7.0);
         s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        s.spacing.interact_size.y = 28.0;
+        s.spacing.menu_margin = egui::Margin::same(12);
+        s.spacing.icon_width = 18.0;
         s.spacing.scroll = egui::style::ScrollStyle::floating();
     });
 }
 
-pub fn card_frame_colored(margin: i8, fill: Color32, border: Color32) -> egui::Frame {
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, border))
-        .corner_radius(12)
-        .inner_margin(margin)
+pub fn card_frame_colored(ui: &egui::Ui, margin: i8, fill: Color32, border: Color32) -> Card {
+    let p = pal(ui);
+    let custom = !p.liquid || fill != p.card_bg || border != p.border;
+    Card { margin: margin.into(), flat: custom.then_some((fill, border)) }
 }
 
-pub fn card_frame(ui: &egui::Ui, margin: i8) -> egui::Frame {
+pub fn card_frame(ui: &egui::Ui, margin: i8) -> Card {
     let p = pal(ui);
-    let mut frame = egui::Frame::new()
-        .fill(p.card_bg)
-        .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(p.corner_radius)
-        .inner_margin(margin);
-    if p.glass_edition {
-        let dark = ui.visuals().dark_mode;
-        frame = frame.shadow(egui::Shadow {
-            offset: [0, 5],
-            blur: 16,
-            spread: 0,
-            color: Color32::from_black_alpha(if dark { 58 } else { 20 }),
-        });
-    }
-    frame
+    card_frame_colored(ui, margin, p.card_bg, p.border)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{is_dark_color, theme_accent, Palette, BLUE, GREEN};
-    use crate::types::{BgMode, Settings};
+    use crate::types::{BgMode, Settings, TextColorMode};
     use eframe::egui::Color32;
 
     #[test]
@@ -828,12 +738,14 @@ mod tests {
     #[test]
     fn theme_accent_tracks_theme_mode_and_color() {
         let mut s = Settings::default();
-        s.dark = true;
         s.bg_mode = BgMode::ThemeDefault;
+        for dark in [true, false] {
+            s.dark = dark;
+            assert_eq!(theme_accent(&s), BLUE);
+        }
+        s.text_mode = TextColorMode::Green;
         assert_eq!(theme_accent(&s), GREEN);
-
-        s.dark = false;
-        assert_eq!(theme_accent(&s), BLUE);
+        s.text_mode = TextColorMode::Auto;
 
         s.bg_mode = BgMode::SolidColor;
         s.bg_color = [184, 50, 95]; // rose theme -> red-dominant accent

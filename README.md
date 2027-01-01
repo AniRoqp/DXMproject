@@ -1,153 +1,151 @@
 <div align="center">
-  <img src="assets/logo.png" alt="RustBlox Logo" width="96" height="96" />
-  <h1>RustBlox</h1>
-  <p><strong>A fast, lightweight, open-source Roblox launcher written in Rust.</strong></p>
-  <p><sub>Windows Legacy (v0.2.0) · Linux preview in development</sub></p>
-
-  <p>
-    <a href="https://github.com/gothssmy-design/rustblox/releases/latest">
-      <img src="https://img.shields.io/github/v/release/gothssmy-design/rustblox?style=flat-square&color=16a34a" alt="Latest Release" />
-    </a>
-    <a href="https://github.com/gothssmy-design/rustblox/releases">
-      <img src="https://img.shields.io/github/downloads/gothssmy-design/rustblox/total?style=flat-square&color=2563eb" alt="Downloads" />
-    </a>
-    <a href="https://github.com/gothssmy-design/rustblox/blob/main/LICENSE">
-      <img src="https://img.shields.io/github/license/gothssmy-design/rustblox?style=flat-square&color=f59e0b" alt="License: GPL-3.0" />
-    </a>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10 / 11" />
-    <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20egui-ea580c?style=flat-square" alt="Rust + egui" />
-    <img src="https://img.shields.io/badge/Status-Windows%20Legacy-f59e0b?style=flat-square" alt="Status: Windows Legacy" />
-    <img src="https://img.shields.io/badge/Linux-Experimental-2563eb?style=flat-square" alt="Linux: Experimental" />
-  </p>
-
-  <p>
-    <a href="https://github.com/gothssmy-design/rustblox/releases/latest"><strong>Download Windows Legacy (v0.2.0, <code>rustblox.exe</code>)</strong></a>
-    ·
-    <a href="https://rustblox.org">rustblox.org</a>
-    ·
-    <a href="https://github.com/gothssmy-design/rustblox/issues">Report a Bug</a>
-  </p>
+  <img src="assets/logo.png" alt="DXMproject logo" width="112" height="112" />
+  <h1>DXMproject</h1>
+  <p><strong>A light Roblox launcher for Windows, written in Rust.</strong></p>
+  <p>English · <a href="README.th.md">ภาษาไทย</a></p>
+  <p><a href="https://github.com/AniRoqp/DXMproject/releases/latest"><strong>Download DXMproject.exe</strong></a></p>
+  <p><sub>Modified version of <a href="https://github.com/gothssmy-design/rustblox">RustBlox</a> by gothssmy-design · GPL-3.0</sub></p>
 </div>
 
----
+![Home page with the last game, friends and recent games](docs/home.webp)
 
-> [!WARNING]
-> ### ⚠️ RustBlox v0.2.0 for Windows is now Legacy and no longer updated
-> **Linux preview development is underway.** Its launcher source now lives in [`linux/`](linux/), alongside—not in place of—the Windows application.
->
-> The Linux preview is experimental and is not a standalone release: it requires a separately installed Rustbucket engine and a Roblox Android package containing x86_64 native libraries. The current Windows release (`v0.2.0`) remains available and unchanged.
+DXMproject is one `.exe` with no installer and no WebView. Browse games, friends and your avatar, pick the server closest to you, and start the official Roblox client when you press **Play**. While nothing changes on screen it uses 0% CPU.
 
----
+The pictures here come from the demo build: the account and its friends are made up, the games are Roblox's public charts.
 
-## Project Status
+## Get started
 
-| Platform | Status | Notes |
-| --- | --- | --- |
-| **Windows** | 🟡 **Legacy (v0.2.0)** | Available to download. No longer updated by the maintainers, but open to forks and pull requests. A new bootstrapper-style Windows launcher is planned. |
-| **Linux** | 🟠 **Experimental preview** | Launcher source is in [`linux/`](linux/). Requires a separately installed Rustbucket engine and an x86_64 Android package; no standalone Linux release is provided yet. |
-| **macOS** | ⚪ **Planned** | Not released yet. |
+1. Install the official [Roblox Player](https://www.roblox.com) once.
+2. [Download `DXMproject.exe`](https://github.com/AniRoqp/DXMproject/releases/latest) and put it in a folder you can write to.
+3. Open it and sign in with **Quick Login**: type the code it shows, or scan the QR, on a device where you are already signed in to Roblox. DXMproject never asks for your password.
 
-More info: [Home](https://rustblox.org) · [Windows Legacy](https://rustblox.org/windows.html) · [Linux preview setup](linux/README.md)
+Windows may show a SmartScreen warning because the file is not code-signed. You can [build it yourself](#build-it-yourself) instead.
 
----
+## Guide
 
-## Why RustBlox?
+### Dress up
 
-The official Roblox Desktop app boots the full 3D game-engine UI and crash handler just to browse games or check your friends list. **RustBlox** gives you a native `egui` launcher in a single portable **27.4 MB** executable and only starts `RobloxPlayerBeta.exe` when you click **Play**.
+![Avatar page with four accessories worn together](docs/avatar.webp)
 
-Measured side-by-side on Windows (`RustBlox v0.2.0` vs official `RobloxPlayerBeta.exe --app`):
+Open **Avatar**, choose a category and click an item to put it on. Click it again to take it off.
 
-| Metric | RustBlox | Official Roblox App (`--app`) |
-| --- | --- | --- |
-| **Disk Footprint** | **27.4 MB** (single `.exe`) | **358.8 MB** (install folder) |
-| **Startup Time (warm)** | **~0.2 s** (`194–238 ms`) | **~2.6 s** (`2,625 ms`) |
-| **Idle Working Set RAM** | **318 – 324 MB** | **1,076.8 MB** (`RobloxPlayerBeta` + `RobloxCrashHandler`) |
-| **Idle Private RAM** | **343 – 348 MB** | **1,278.3 MB** |
+- **Several at once.** With *Wear several of the same kind together* on, hats, hair and other accessories add up, to Roblox's limit of 10. Layered clothing goes to 5, and **Wearing** lets you change which layer is on top.
+- **Any skin colour.** **Body & Skin** colours the whole body or one part, from Roblox's palette or a hex code.
+- **Body shape.** Height, width, head, build and proportion sliders, in the same tab.
+- **Mistakes are cheap.** Undo and redo sit under the figure. Turn *Save every change to Roblox right away* off to try things first and save once.
+- **Outfits.** **Save outfit** stores what you wear. The **Outfits** tab puts it back on.
 
-*(When you click **Play**, Roblox still runs `RobloxPlayerBeta.exe` for the 3D game itself. Once you exit, RustBlox can automatically close lingering background Roblox processes so they don't sit idle in memory.)*
+Colours, clothes and body are sent to Roblox in one request, so an avatar can no longer end up half changed.
 
----
+![Skin colours and body shape](docs/colours.webp)
 
-## Features
+### Join a server near you
 
-These features are in the **Windows Legacy v0.2.0** release:
+![Servers tab with the distance to each Roblox city and a list of servers](docs/servers.webp)
 
-- **Quick Login & Encrypted Sessions:** Never asks for or stores your password. Sign in with Roblox's official Quick Login code or QR approved on `roblox.com`. Active sessions (`session.dat`) and saved multi-account profiles (`accounts.dat`) are encrypted locally with **Windows DPAPI** and tied to your Windows user account.
-- **Native Hardware-Accelerated UI:** Rendered directly in Rust via `eframe` + `egui` (`0.37`) — no WebView, Chromium, or Electron overhead — with smooth animations, hover WebM/VP8 game video previews, and a 3D avatar preview.
-- **Game Discovery & Server Browser:** Browse Home, Charts, Search, Recent games, Favorites, Game Passes, and live public servers.
-- **Friends & Social:** Manage friends, incoming friend requests, followers, following, and user profiles.
-- **FastFlags & Target FPS:** Set FPS caps (`60`, `120`, `144`, `240`, `999`), choose renderers (`Auto`, `Direct3D 11`, `Vulkan`, `OpenGL`), lighting & texture presets, or import/export custom FastFlags JSON (`ClientAppSettings.json`).
-- **Auto-Close Background Roblox:** Automatically closes lingering background/tray Roblox processes after leaving a game.
-- **Smart Notifications:** Minimalist top-center popups, Silent mode toggle, and persistent show-once deduplication covering updates, background auto-kill alerts, and incoming friend requests.
-- **Themes & Live Showcase:** Light/Dark modes, custom solid/wallpaper backgrounds, text contrast controls, and a live preview showcase for Home, Profile, and Login screens in Settings.
-- **Built-In Self-Updater:** Check and install updates right inside Settings without uninstalling or reinstalling:
-  - **Major/UI Updates:** Closes cleanly into an **Updating RustBlox** window with progress bar, swaps the `.exe`, and relaunches automatically.
-  - **Small Bugfix Patches:** Applies in the background with no restart required.
-  - Never installs automatically unless you click Update.
+Open a game and choose **Servers**.
 
----
+- **Your distance to Roblox** is measured from your PC to Roblox's own machines in each city. **Show all** lists all 22.
+- **Join nearest server** looks for an open server in the closest city and joins it.
+- **The list** shows your distance, the city, players, and the server's own FPS and ping. Sort it, hide full servers, copy a server's ID or join it directly.
 
-## Getting Started (Windows Legacy)
+No program can make a given server answer faster. What lowers ping is joining one that is close, and that is what this does. To make **Play** always do it, turn on *Play always joins the nearest server* in **Settings → Servers**.
 
-1. Make sure the official **Roblox Player** is installed once from [roblox.com](https://www.roblox.com).
-2. Download the single `rustblox.exe` from [**Releases**](https://github.com/gothssmy-design/rustblox/releases/latest) or the [**Windows Legacy page**](https://rustblox.org/windows.html) (no installer or extra folders needed — put it on your Desktop or anywhere writable).
-3. Run `rustblox.exe` and sign in using **Roblox Quick Login**.
+Finding a server's city needs you to be signed in: DXMproject asks Roblox the question its own client asks before joining.
 
-> All settings, themes, FastFlags, and encrypted sessions are stored in `%LOCALAPPDATA%\rustblox`, so replacing or updating `rustblox.exe` keeps your data intact.
+### Numbers on top of the game
 
-### Linux
+![Overlay with FPS, CPU, GPU, RAM and ping above a window](docs/overlay.webp)
 
-Linux is an **experimental preview**, separate from the Windows Legacy application. See [Linux setup and build instructions](linux/README.md). It requires a compatible `rustbucket-engine` installed at `~/.local/bin/rustbucket-engine` and a Roblox Android package containing `lib/x86_64/libroblox.so`; the engine and Roblox client are not bundled here.
+Turn on **Settings → Overlay**, choose the numbers and a corner. `Ctrl+Shift+O` hides it during a game. It shows only while Roblox is in front, and clicks go through it. FPS comes from the frame counters Windows keeps for every program; the game's memory is never read.
 
----
+![Overlay settings](docs/overlay-settings.webp)
 
-## FAQ
+### Make it yours
 
-**Is RustBlox free?**
-Yes, RustBlox is 100% free and open source under GPL-3.0.
+![Customise mode](docs/customise.webp)
 
-**Is the Windows version still updated?**
-No. `v0.2.0` is now **RustBlox Windows Legacy**. It stays available to download and use, but it won't get any more updates from us. You can fork it, commit changes, and send pull requests. A new **bootstrapper-style Windows launcher** is planned for the future.
+Click your picture at the top right, then **Customise**.
 
-**Is there a Linux or macOS version?**
-The Linux launcher source is available as an **experimental preview** under [`linux/`](linux/), but it still requires a separately installed engine and x86_64 Roblox Android package. A **macOS version is planned**.
+- Drag the dots to reorder the home page and the menu. The eye hides a part.
+- **Text** adds your own card. `{name}`, `{friends}`, `{online}`, `{robux}`, `{time}` and `{date}` turn into the real thing.
+- **Links** adds buttons that open a web page, or a game by its place ID.
+- **Picture** adds an image from the web or from your PC.
+- **Copy** and **Paste** share a layout as text. **Back to normal** resets it.
 
-**Does it need anything installed?**
-Windows 10 or Windows 11, plus the official Roblox Player installed once from `roblox.com`. RustBlox itself is a standalone `rustblox.exe` with no extra runtime or installer folders.
+The same home page afterwards:
 
-**Does it store my password or login anywhere?**
-No. RustBlox never asks for or stores your password. Login uses Roblox Quick Login on `roblox.com`, and your local session cookie is encrypted on your PC with Windows DPAPI (and zero-wiped when you sign out).
+![Home page with a greeting and link buttons](docs/home-custom.webp)
 
-**Is there a ban risk?**
-RustBlox is a launcher, not an exploit, script executor, or memory injector — it launches the official `RobloxPlayerBeta.exe` client and configures `ClientAppSettings.json` FastFlags (similar to Bloxstrap). That said, because it is an unofficial third-party tool, zero risk can never be guaranteed if Roblox changes its policies or if you import risky custom FastFlags yourself.
+**Settings → Look** has six styles, light and dark mode, your own wallpaper, colours and corner roundness.
 
----
+![Light mode](docs/light.webp)
 
-## Building from Source
+### Compare Robux prices
 
-Requires [Rust](https://rustup.rs/) (`edition = "2024"`) on Windows:
+![Robux packs ranked by price](docs/robux.webp)
+
+**Robux** ranks the packs Roblox's shop offers you by price per Robux, in the currency you choose. Buying happens on roblox.com; DXMproject never sees a card and never pays.
+
+![Premium price by country](docs/premium.webp)
+
+Roblox does not publish pack prices for other countries, so the second table compares Premium from each country's App Store page, with the date it was read. A store charges the price of the country the account belongs to.
+
+Exchange rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com).
+
+### Updates
+
+DXMproject looks for a new release every 10 minutes while it runs and shows a notification. **Update now** downloads it, checks it against GitHub's SHA-256, replaces the program and opens it again. Nothing is installed until you click. Switch it off in **Settings → Updates**.
+
+### Also there
+
+- `Ctrl+K` searches games from any page.
+- Friends, requests, followers, profiles, favourites and game passes.
+- FastFlags and an FPS cap, with JSON import and export.
+- RAM and CPU limits for the launcher, behind the chip button.
+- Tray, start with Windows, Discord Rich Presence, and closing leftover Roblox processes. Each has its own switch.
+
+## Privacy and safety
+
+- The Roblox session is encrypted with Windows DPAPI for your Windows account and stays in `%LOCALAPPDATA%\DXMproject`. The first run copies an existing RustBlox profile; the original stays where it is.
+- DXMproject talks to Roblox, GitHub (updates), Apple's App Store pages and the exchange rate service (Robux page), your local Discord app, and any web pictures you add yourself.
+- It starts the official client and writes `ClientAppSettings.json`. It is not an exploit, script executor or injector. It is still an unofficial tool, so nobody can promise zero risk, above all with FastFlags you import.
+
+## Known limits
+
+- Made for Windows 10 and 11, 64-bit.
+- This version was tested with a made-up account and a stand-in game window. Saving avatars and outfits, joining servers and looking up their cities follow Roblox's web interfaces, but have not been tried on a live account yet. Please [open an issue](https://github.com/AniRoqp/DXMproject/issues) if something is off.
+- [`linux/`](linux/) holds a separate, experimental launcher that needs an engine and a Roblox Android package that are not included. See [its README](linux/README.md).
+
+## Build it yourself
+
+Needs [Rust](https://rustup.rs/) on Windows:
 
 ```powershell
-git clone https://github.com/gothssmy-design/rustblox.git
-cd rustblox
 cargo build --release
 ```
 
-The standalone executable will be generated at `target\release\rustblox.exe`.
+The result is `target\release\DXMproject.exe`.
 
-### Linux preview launcher
+| Command | What it does |
+| --- | --- |
+| `cargo test` | Runs the unit tests |
+| `cargo build --release --features demo` | Made-up account with public charts, for screenshots. Uses no session and leaves the registry and Roblox alone |
+| `python tools/make_assets.py` | Rebuilds the logo, the `.ico` and the icon atlas |
 
-The separate Linux launcher project can be built from the repository root:
+To publish a version, raise `version` in `Cargo.toml`, commit, and push a tag with the same number. [The release workflow](.github/workflows/release.yml) tests it, builds it and publishes the `.exe`, and running copies find it within 10 minutes:
 
-```sh
-cargo build --release --manifest-path linux/Cargo.toml
-cargo test --manifest-path linux/Cargo.toml
+```powershell
+git tag v1.0.1
+git push origin main v1.0.1
 ```
 
-See [Linux setup](linux/README.md) for the engine and package requirements. These commands do not alter or replace the Windows application.
-
----
+A fork that publishes its own builds changes `RELEASES_REPO` in `src/updater.rs`.
 
 ## License
 
-Licensed under the [**GNU General Public License v3.0 (GPL-3.0)**](LICENSE).
+[GPL-3.0](LICENSE), the same as RustBlox. The original work is copyright gothssmy-design and contributors; this repository contains modified versions of their files.
+
+The data centre numbers in `src/servers.rs` come from [RoSeal](https://github.com/RoSeal-Extension/Data), GPL-3.0. The bundled fonts, [Inter](https://github.com/rsms/inter) and [Noto Sans Thai](https://github.com/notofonts/thai), are under the SIL Open Font License 1.1.
+
+DXMproject is not affiliated with Roblox Corporation. Game pictures belong to their creators.

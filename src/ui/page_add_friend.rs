@@ -1,6 +1,6 @@
-﻿use std::collections::HashSet;
+use std::collections::HashSet;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
-use crate::app::RustBlox;
+use crate::app::DxmApp;
 use crate::theme::{
     accent_color, card_frame_colored, is_dark_color, pal, Palette, BLUE, GREEN, ORANGE, RED,
 };
@@ -14,7 +14,7 @@ enum UserCardMode {
     Friend,
 }
 
-impl RustBlox {
+impl DxmApp {
     pub fn page_add_friend(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let accent = accent_color(ui);
@@ -32,22 +32,19 @@ impl RustBlox {
                 let mut do_search = false;
 
                 // Header & search card
-                card_frame_colored(20, p.friends_card_bg, p.friends_border).show(ui, |ui| {
+                card_frame_colored(ui, 20, p.friends_card_bg, p.friends_border).show(ui, |ui| {
                     ui.set_width(ui.available_width());
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let back_btn = egui::Button::image_and_text(
-                            egui::Image::new(egui::include_image!(
-                                "../../assets/icon_arrow_left.png"
-                            ))
-                            .fit_to_exact_size(egui::vec2(14.0, 14.0))
+                            crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Back, 18.9)
                             .tint(p.text),
-                            RichText::new("Back").size(13.0).strong().color(p.text),
+                            RichText::new("Back").font(crate::theme::bold(13.0)).color(p.text),
                         )
                         .fill(p.surface_bg)
                         .stroke(egui::Stroke::new(1.0, p.friends_border))
-                        .corner_radius(8)
+                        .corner_radius(14)
                         .min_size(egui::vec2(0.0, 30.0));
                         if ui
                             .add(back_btn)
@@ -61,8 +58,7 @@ impl RustBlox {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(
                                 RichText::new("Friends & Requests")
-                                    .size(21.0)
-                                    .strong()
+                                    .font(crate::theme::bold(21.0))
                                     .color(p.text),
                             );
                             ui.label(
@@ -81,17 +77,14 @@ impl RustBlox {
                     egui::Frame::new()
                         .fill(p.surface_bg)
                         .stroke(egui::Stroke::new(1.2, p.text_border))
-                        .corner_radius(10)
+                        .corner_radius(14)
                         .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.add(
-                                    egui::Image::new(egui::include_image!(
-                                        "../../assets/icon_search.png"
-                                    ))
-                                    .fit_to_exact_size(egui::vec2(15.0, 15.0))
+                                    crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Search, 20.2)
                                     .tint(p.muted),
                                 );
 
@@ -101,12 +94,11 @@ impl RustBlox {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         let sbtn = egui::Button::new(
                                             RichText::new("Search")
-                                                .size(13.0)
-                                                .strong()
+                                                .font(crate::theme::bold(13.0))
                                                 .color(accent_fg),
                                         )
                                         .fill(accent)
-                                        .corner_radius(8)
+                                        .corner_radius(14)
                                         .min_size(egui::vec2(78.0, 30.0));
                                         if ui
                                             .add(sbtn)
@@ -141,7 +133,7 @@ impl RustBlox {
                                         let edit_w = ui.available_width().max(120.0);
                                         let search_edit = ui.add(
                                             egui::TextEdit::singleline(&mut self.new_friend)
-                                                .frame(egui::Frame::NONE)
+                                                .frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER)
                                                 .hint_text("Enter @username or display name...")
                                                 .desired_width(edit_w),
                                         );
@@ -164,10 +156,10 @@ impl RustBlox {
 
                 // Show Search results when active, otherwise show Requests / Friends / Followers / Following tabs
                 if self.friend_searching {
-                    card_frame_colored(24, p.friends_card_bg, p.friends_border).show(ui, |ui| {
+                    card_frame_colored(ui, 24, p.friends_card_bg, p.friends_border).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            crate::ui::widgets::loader(ui, 16.0);
                             ui.label(
                                 RichText::new(format!(
                                     "Searching Roblox players for \"{}\"...",
@@ -182,7 +174,7 @@ impl RustBlox {
                     let mut clear_search_results = false;
                     match res {
                         Err(e) => {
-                            card_frame_colored(18, p.friends_card_bg, p.friends_border).show(
+                            card_frame_colored(ui, 18, p.friends_card_bg, p.friends_border).show(
                                 ui,
                                 |ui| {
                                     ui.set_width(ui.available_width());
@@ -202,7 +194,7 @@ impl RustBlox {
                             );
                         }
                         Ok(list) if list.is_empty() => {
-                            card_frame_colored(28, p.friends_card_bg, p.friends_border).show(
+                            card_frame_colored(ui, 28, p.friends_card_bg, p.friends_border).show(
                                 ui,
                                 |ui| {
                                     ui.set_width(ui.available_width());
@@ -213,8 +205,7 @@ impl RustBlox {
                                                 "No players found for \"{}\"",
                                                 self.friend_searched
                                             ))
-                                            .size(16.0)
-                                            .strong(),
+                                            .font(crate::theme::bold(16.0)),
                                         );
                                         ui.add_space(4.0);
                                         ui.label(
@@ -240,8 +231,7 @@ impl RustBlox {
                                         "Results for \"{}\"",
                                         self.friend_searched
                                     ))
-                                    .size(16.5)
-                                    .strong(),
+                                    .font(crate::theme::bold(16.5)),
                                 );
                                 ui.label(
                                     RichText::new(format!("({} players)", list_clone.len()))
@@ -260,7 +250,7 @@ impl RustBlox {
                                                 )
                                                 .fill(p.surface_bg)
                                                 .stroke(egui::Stroke::new(1.0, p.friends_border))
-                                                .corner_radius(7),
+                                                .corner_radius(14),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
@@ -287,7 +277,7 @@ impl RustBlox {
                                     ui.vertical_centered(|ui| {
                                         if self.friend_search_loading_more {
                                             ui.horizontal(|ui| {
-                                                ui.spinner();
+                                                crate::ui::widgets::loader(ui, 16.0);
                                                 ui.label(
                                                     RichText::new("Loading more players...")
                                                         .color(p.muted),
@@ -297,12 +287,11 @@ impl RustBlox {
                                             .add(
                                                 egui::Button::new(
                                                     RichText::new("Load More Players")
-                                                        .size(13.0)
-                                                        .strong(),
+                                                        .font(crate::theme::bold(13.0)),
                                                 )
                                                 .fill(p.surface_bg)
                                                 .stroke(egui::Stroke::new(1.0, p.friends_border))
-                                                .corner_radius(8),
+                                                .corner_radius(14),
                                             )
                                             .clicked()
                                         {
@@ -364,8 +353,7 @@ impl RustBlox {
                 let label = format!("{}{}", tab.label(), count_suffix);
                 let btn = egui::Button::new(
                     RichText::new(label)
-                        .size(13.0)
-                        .strong()
+                        .font(crate::theme::bold(13.0))
                         .color(if selected { accent_fg } else { p.text }),
                 )
                 .fill(if selected { accent } else { p.surface_bg })
@@ -374,7 +362,7 @@ impl RustBlox {
                 } else {
                     egui::Stroke::new(1.0, p.friends_border)
                 })
-                .corner_radius(8)
+                .corner_radius(14)
                 .min_size(egui::vec2(0.0, 32.0));
 
                 if ui
@@ -395,7 +383,7 @@ impl RustBlox {
                 )
                 .fill(p.surface_bg)
                 .stroke(egui::Stroke::new(1.0, p.friends_border))
-                .corner_radius(8)
+                .corner_radius(14)
                 .min_size(egui::vec2(0.0, 32.0));
                 if ui
                     .add_enabled(!is_loading, rbtn)
@@ -417,10 +405,10 @@ impl RustBlox {
                     .map(|l| l.is_empty())
                     .unwrap_or(true))
         {
-            card_frame_colored(24, p.friends_card_bg, p.friends_border).show(ui, |ui| {
+            card_frame_colored(ui, 24, p.friends_card_bg, p.friends_border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    crate::ui::widgets::loader(ui, 16.0);
                     ui.label(
                         RichText::new(format!("Loading {}...", active_tab.label()))
                             .size(14.0)
@@ -432,7 +420,7 @@ impl RustBlox {
         }
 
         if let Some(err) = self.social_errs.get(&active_tab) {
-            card_frame_colored(20, p.friends_card_bg, p.friends_border).show(ui, |ui| {
+            card_frame_colored(ui, 20, p.friends_card_bg, p.friends_border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.colored_label(
                     RED,
@@ -462,14 +450,13 @@ impl RustBlox {
                 SocialTab::Followers => "No followers yet.",
                 SocialTab::Following => "You are not following anyone yet.",
             };
-            card_frame_colored(28, p.friends_card_bg, p.friends_border).show(ui, |ui| {
+            card_frame_colored(ui, 28, p.friends_card_bg, p.friends_border).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(empty_msg)
-                            .size(15.0)
-                            .strong()
+                            .font(crate::theme::bold(15.0))
                             .color(p.text),
                     );
                     ui.add_space(4.0);
@@ -503,15 +490,15 @@ impl RustBlox {
             ui.vertical_centered(|ui| {
                 if self.social_loading_more.contains(&active_tab) {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        crate::ui::widgets::loader(ui, 16.0);
                         ui.label(RichText::new("Loading more...").color(p.muted));
                     });
                 } else if ui
                     .add(
-                        egui::Button::new(RichText::new("Load More").size(13.0).strong())
+                        egui::Button::new(RichText::new("Load More").font(crate::theme::bold(13.0)))
                             .fill(p.surface_bg)
                             .stroke(egui::Stroke::new(1.0, p.friends_border))
-                            .corner_radius(8),
+                            .corner_radius(14),
                     )
                     .clicked()
                 {
@@ -559,7 +546,7 @@ impl RustBlox {
                     let is_verified =
                         u.verified || self.friend_search_verified.contains(&u.id);
 
-                    card_frame_colored(13, p.friends_card_bg, p.friends_border).show(ui, |ui| {
+                    card_frame_colored(ui, 13, p.friends_card_bg, p.friends_border).show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
@@ -592,7 +579,7 @@ impl RustBlox {
                                         };
                                         let dlabel = ui.add(
                                             egui::Label::new(
-                                                RichText::new(disp_text).size(14.5).strong(),
+                                                RichText::new(disp_text).font(crate::theme::bold(14.5)),
                                             )
                                             .truncate()
                                             .sense(Sense::click()),
@@ -662,12 +649,11 @@ impl RustBlox {
                                             } else {
                                                 "Accept"
                                             })
-                                            .size(11.5)
-                                            .strong()
+                                            .font(crate::theme::bold(11.5))
                                             .color(Color32::WHITE),
                                         )
-                                        .fill(GREEN)
-                                        .corner_radius(7);
+                                        .fill(BLUE)
+                                        .corner_radius(14);
                                         if ui
                                             .add_enabled(!is_responding, acc_btn)
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -684,7 +670,7 @@ impl RustBlox {
                                         )
                                         .fill(p.surface_bg)
                                         .stroke(egui::Stroke::new(1.0, p.friends_border))
-                                        .corner_radius(7);
+                                        .corner_radius(14);
                                         if ui
                                             .add_enabled(!is_responding, dec_btn)
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -701,12 +687,11 @@ impl RustBlox {
                                             if let Some(pid) = u.place_id {
                                                 let join_btn = egui::Button::new(
                                                     RichText::new("Join")
-                                                        .size(11.5)
-                                                        .strong()
+                                                        .font(crate::theme::bold(11.5))
                                                         .color(Color32::WHITE),
                                                 )
-                                                .fill(GREEN)
-                                                .corner_radius(7);
+                                                .fill(BLUE)
+                                                .corner_radius(14);
                                                 if ui
                                                     .add(join_btn)
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -748,12 +733,11 @@ impl RustBlox {
                                         } else if is_incoming {
                                             let acc_btn = egui::Button::new(
                                                 RichText::new("Accept")
-                                                    .size(11.5)
-                                                    .strong()
+                                                    .font(crate::theme::bold(11.5))
                                                     .color(Color32::WHITE),
                                             )
-                                            .fill(GREEN)
-                                            .corner_radius(7);
+                                            .fill(BLUE)
+                                            .corner_radius(14);
                                             if ui
                                                 .add_enabled(!is_responding, acc_btn)
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -767,23 +751,21 @@ impl RustBlox {
                                         } else if is_sent {
                                             let sent_badge = egui::Button::new(
                                                 RichText::new("Request Sent \u{2713}")
-                                                    .size(11.5)
-                                                    .strong()
+                                                    .font(crate::theme::bold(11.5))
                                                     .color(GREEN),
                                             )
                                             .fill(p.surface_bg)
                                             .stroke(egui::Stroke::new(1.0, p.friends_border))
-                                            .corner_radius(7);
+                                            .corner_radius(14);
                                             ui.add_enabled(false, sent_badge);
                                         } else {
                                             let add_btn = egui::Button::new(
                                                 RichText::new("+ Add Friend")
-                                                    .size(11.5)
-                                                    .strong()
+                                                    .font(crate::theme::bold(11.5))
                                                     .color(accent_fg),
                                             )
                                             .fill(accent)
-                                            .corner_radius(7);
+                                            .corner_radius(14);
                                             if ui
                                                 .add(add_btn)
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -811,7 +793,7 @@ impl RustBlox {
                                         )
                                         .fill(p.surface_bg)
                                         .stroke(egui::Stroke::new(1.0, p.friends_border))
-                                        .corner_radius(7);
+                                        .corner_radius(14);
                                         if ui
                                             .add(prof_btn)
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)

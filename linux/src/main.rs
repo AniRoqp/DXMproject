@@ -1192,7 +1192,7 @@ impl eframe::App for RustbloxLauncher {
                                 }
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Rustblox")
+                                        egui::RichText::new("DXMproject")
                                             .size(20.0)
                                             .strong()
                                             .color(egui::Color32::from_rgb(244, 244, 246)),
@@ -1706,7 +1706,7 @@ fn run_speed_test() -> Result<(), String> {
     let startup_ms = initial_metrics.process_age.as_secs_f64() * 1_000.0;
     let startup_resolution_ms = 1_000.0 / initial_metrics.ticks_per_second as f64;
 
-    println!("Rustblox CLI speed test");
+    println!("DXMproject CLI speed test");
     if startup_ms < startup_resolution_ms {
         println!("Process startup to CLI: <{startup_resolution_ms:.0} ms (kernel tick resolution)");
     } else {
@@ -1730,7 +1730,7 @@ fn run_speed_test() -> Result<(), String> {
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|argument| argument == "--speed-test") {
         if let Err(error) = run_speed_test() {
-            eprintln!("Rustblox speed test failed: {error}");
+            eprintln!("DXMproject speed test failed: {error}");
             std::process::exit(1);
         }
         return Ok(());
@@ -1740,11 +1740,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([510.0, 540.0])
             .with_resizable(true)
-            .with_title("Rustblox"),
+            .with_title("DXMproject"),
         ..Default::default()
     };
     eframe::run_native(
-        "Rustblox",
+        "DXMproject",
         options,
         Box::new(|cc| Ok(Box::new(RustbloxLauncher::new(cc)))),
     )

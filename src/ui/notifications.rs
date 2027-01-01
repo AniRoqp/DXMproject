@@ -1,7 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
-use crate::app::RustBlox;
+use crate::app::DxmApp;
 use crate::auth::save_settings;
-use crate::roblox_process::enumerate_roblox_processes;
 use crate::theme::{
     card_frame, is_dark_color, pal, theme_accent, Palette, BLUE, GREEN, ORANGE, RED,
 };
@@ -32,7 +31,7 @@ fn kind_accent(kind: ToastKind, accent: Color32) -> Color32 {
     }
 }
 
-fn fire_toast_action(app: &mut RustBlox, act: ToastAction, acts: &mut Vec<Action>) {
+fn fire_toast_action(app: &mut DxmApp, act: ToastAction, acts: &mut Vec<Action>) {
     match act {
         ToastAction::AcceptFriendRequest { uid, uname } => {
             acts.push(Action::AcceptFriendRequest(uid, uname));
@@ -44,9 +43,7 @@ fn fire_toast_action(app: &mut RustBlox, act: ToastAction, acts: &mut Vec<Action
             app.friend_searched.clear();
             acts.push(Action::OpenAddFriend);
         }
-        ToastAction::OpenSettings => {
-            acts.push(Action::Go(Page::Settings));
-        }
+        ToastAction::UpdateApp => app.start_app_update_download(true),
         ToastAction::OpenUrl(url) => {
             acts.push(Action::OpenUrl(url));
         }
@@ -69,7 +66,7 @@ fn format_age(now: f64, created: f64) -> String {
     }
 }
 
-impl RustBlox {
+impl DxmApp {
     pub fn render_notifications(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         if self.settings.notifications_silent {
             if !self.toasts.is_empty() {
@@ -82,15 +79,14 @@ impl RustBlox {
         }
 
         let now = ctx.input(|i| i.time);
-        let dt = ctx.input(|i| i.stable_dt as f64).clamp(0.0, 0.1);
         let screen = ctx.input(|i| i.content_rect());
         if !screen.is_positive() {
             return;
         }
 
         for toast in &mut self.toasts {
-            if toast.paused_at.is_some() && toast.dismissed_at.is_none() {
-                toast.created_at += dt;
+            if let (Some(paused), None) = (toast.paused_at, toast.dismissed_at) {
+                toast.created_at += now - paused;
             }
             if toast.dismissed_at.is_none()
                 && toast.duration > 0.0
@@ -109,11 +105,13 @@ impl RustBlox {
             return;
         }
 
-        ctx.request_repaint();
+        // Full speed only while a toast slides in or out; the countdown bar needs far less.
+        let moving = self.toasts.iter().any(|t| t.dismissed_at.is_some() || now - t.created_at < ENTER_SECS);
+        ctx.request_repaint_after(std::time::Duration::from_millis(if moving { 0 } else { 100 }));
         let accent = theme_accent(&self.settings);
 
         let center_x = screen.center().x - TOAST_WIDTH * 0.5;
-        let mut cursor_y = if self.cookie.is_some() { 58.0 } else { 16.0 };
+        let mut cursor_y = if self.cookie.is_some() { 84.0 } else { 16.0 };
 
         let ids: Vec<u64> = self.toasts.iter().rev().map(|t| t.id).collect();
         for tid in ids {
@@ -159,22 +157,11 @@ impl RustBlox {
                 .show(ctx, |ui| {
                     let p = pal(ui);
                     ui.set_opacity(alpha);
-                    let border_c = Color32::from_rgba_unmultiplied(
-                        kind_color.r(),
-                        kind_color.g(),
-                        kind_color.b(),
-                        170,
-                    );
-                    let card_fill = if self.settings.dark {
-                        Color32::from_rgba_unmultiplied(18, 22, 30, 248)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 250)
-                    };
 
                     let frame_resp = egui::Frame::new()
-                        .fill(card_fill)
-                        .stroke(egui::Stroke::new(1.2, border_c))
-                        .corner_radius(11)
+                        .fill(p.window_bg)
+                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .corner_radius(22)
                         .shadow(egui::Shadow {
                             offset: [0, 8],
                             blur: 24,
@@ -183,9 +170,9 @@ impl RustBlox {
                         })
                         .inner_margin(egui::Margin {
                             left: 14,
-                            right: 11,
-                            top: 9,
-                            bottom: 10,
+                            right: 14,
+                            top: 12,
+                            bottom: 13,
                         })
                         .show(ui, |ui| {
                             ui.set_width(TOAST_WIDTH - 25.0);
@@ -247,8 +234,7 @@ impl RustBlox {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&toast.title)
-                                                    .size(13.0)
-                                                    .strong()
+                                                    .font(crate::theme::bold(13.0))
                                                     .color(p.text),
                                             )
                                             .truncate(),
@@ -291,12 +277,11 @@ impl RustBlox {
                                             if let Some((label, act)) = &toast.primary_action {
                                                 let btn = egui::Button::new(
                                                     RichText::new(label)
-                                                        .size(11.0)
-                                                        .strong()
+                                                        .font(crate::theme::bold(11.0))
                                                         .color(primary_fg),
                                                 )
                                                 .fill(kind_color)
-                                                .corner_radius(6)
+                                                .corner_radius(14)
                                                 .min_size(egui::vec2(0.0, 22.0));
                                                 if ui
                                                     .add(btn)
@@ -317,7 +302,7 @@ impl RustBlox {
                                                 )
                                                 .fill(p.surface_bg)
                                                 .stroke(egui::Stroke::new(1.0, p.border))
-                                                .corner_radius(6)
+                                                .corner_radius(14)
                                                 .min_size(egui::vec2(0.0, 22.0));
                                                 if ui
                                                     .add(btn)
@@ -345,19 +330,13 @@ impl RustBlox {
                                 .unwrap_or(false)
                         });
 
-                    let strip = egui::Rect::from_min_max(
-                        egui::pos2(card_rect.left() + 2.0, card_rect.top() + 8.0),
-                        egui::pos2(card_rect.left() + 5.0, card_rect.bottom() - 8.0),
-                    );
-                    ui.painter().rect_filled(strip, CornerRadius::same(2), kind_color);
-
                     if toast.duration > 0.0 && toast.dismissed_at.is_none() {
                         let rem = (1.0 - ((now - toast.created_at) / toast.duration))
                             .clamp(0.0, 1.0) as f32;
-                        let bar_w = (card_rect.width() - 24.0) * rem;
+                        let bar_w = (card_rect.width() - 44.0) * rem;
                         if bar_w > 1.0 {
                             let bar = egui::Rect::from_min_size(
-                                egui::pos2(card_rect.left() + 12.0, card_rect.bottom() - 3.0),
+                                egui::pos2(card_rect.left() + 22.0, card_rect.bottom() - 4.0),
                                 egui::vec2(bar_w, 2.0),
                             );
                             ui.painter().rect_filled(
@@ -422,8 +401,7 @@ impl RustBlox {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Notifications")
-                                .size(20.0)
-                                .strong()
+                                .font(crate::theme::bold(20.0))
                                 .color(p.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -442,8 +420,7 @@ impl RustBlox {
                             let silent = self.settings.notifications_silent;
                             let silent_btn = egui::Button::new(
                                 RichText::new(if silent { "Silent: On" } else { "Silent: Off" })
-                                    .size(12.0)
-                                    .strong()
+                                    .font(crate::theme::bold(12.0))
                                     .color(if silent { Color32::WHITE } else { p.text }),
                             )
                             .fill(if silent { ORANGE } else { p.surface_bg })
@@ -451,7 +428,7 @@ impl RustBlox {
                                 1.0,
                                 if silent { ORANGE } else { p.border },
                             ))
-                            .corner_radius(7);
+                            .corner_radius(14);
                             if ui
                                 .add(silent_btn)
                                 .on_hover_text("Mute top-center popups while still logging alerts here")
@@ -470,8 +447,8 @@ impl RustBlox {
 
                 ui.add_space(10.0);
 
-                // Minimalist 2-card status summary: Roblox API + RustBlox & Background Process
-                let (procs, _) = enumerate_roblox_processes();
+                // Minimalist 2-card status summary: Roblox API + DXMproject & Background Process
+                let procs = crate::roblox_process::recent_roblox_processes();
                 let req_count = self
                     .social_lists
                     .get(&SocialTab::Requests)
@@ -490,8 +467,7 @@ impl RustBlox {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Roblox API")
-                                        .size(13.5)
-                                        .strong()
+                                        .font(crate::theme::bold(13.5))
                                         .color(BLUE),
                                 );
                                 ui.with_layout(
@@ -530,12 +506,11 @@ impl RustBlox {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(format!("Download v{ver}"))
-                                                .size(11.5)
-                                                .strong()
+                                                .font(crate::theme::bold(11.5))
                                                 .color(accent_fg),
                                         )
                                         .fill(accent)
-                                        .corner_radius(6),
+                                        .corner_radius(14),
                                     )
                                     .clicked()
                                 {
@@ -554,11 +529,10 @@ impl RustBlox {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "RustBlox v{}",
+                                        "DXMproject v{}",
                                         env!("CARGO_PKG_VERSION")
                                     ))
-                                    .size(13.5)
-                                    .strong()
+                                    .font(crate::theme::bold(13.5))
                                     .color(GREEN),
                                 );
                                 ui.with_layout(
@@ -569,12 +543,11 @@ impl RustBlox {
                                                 .add(
                                                     egui::Button::new(
                                                         RichText::new("Kill Roblox")
-                                                            .size(11.5)
-                                                            .strong()
+                                                            .font(crate::theme::bold(11.5))
                                                             .color(Color32::WHITE),
                                                     )
                                                     .fill(RED)
-                                                    .corner_radius(6),
+                                                    .corner_radius(14),
                                                 )
                                                 .clicked()
                                             {
@@ -613,12 +586,11 @@ impl RustBlox {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(format!("Update to v{}", rel.version))
-                                                .size(11.5)
-                                                .strong()
+                                                .font(crate::theme::bold(11.5))
                                                 .color(accent_fg),
                                         )
                                         .fill(accent)
-                                        .corner_radius(6),
+                                        .corner_radius(14),
                                     )
                                     .clicked()
                                 {
@@ -638,8 +610,7 @@ impl RustBlox {
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new("No notifications yet.")
-                                    .size(14.5)
-                                    .strong()
+                                    .font(crate::theme::bold(14.5))
                                     .color(p.text),
                             );
                             ui.add_space(4.0);
@@ -667,7 +638,7 @@ impl RustBlox {
 
 #[allow(clippy::too_many_arguments)]
 fn render_history_row(
-    app: &mut RustBlox,
+    app: &mut DxmApp,
     ui: &mut egui::Ui,
     item: &crate::types::NotificationItem,
     now: f64,
@@ -679,7 +650,7 @@ fn render_history_row(
     let kcol = kind_accent(item.kind, accent);
     let src_col = match item.source {
         NotificationSource::RobloxApi => BLUE,
-        NotificationSource::RustBlox => GREEN,
+        NotificationSource::App => GREEN,
         NotificationSource::Process => ORANGE,
     };
 
@@ -704,15 +675,13 @@ fn render_history_row(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(item.source.label())
-                                .size(10.5)
-                                .strong()
+                                .font(crate::theme::bold(10.5))
                                 .color(src_col),
                         );
                         ui.label(RichText::new("·").size(10.5).color(p.muted));
                         ui.label(
                             RichText::new(&item.title)
-                                .size(13.0)
-                                .strong()
+                                .font(crate::theme::bold(13.0))
                                 .color(p.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -734,12 +703,11 @@ fn render_history_row(
                             if let Some((label, act)) = &item.primary_action {
                                 let btn = egui::Button::new(
                                     RichText::new(label)
-                                        .size(11.0)
-                                        .strong()
+                                        .font(crate::theme::bold(11.0))
                                         .color(accent_fg),
                                 )
                                 .fill(accent)
-                                .corner_radius(6);
+                                .corner_radius(14);
                                 if ui.add(btn).clicked() {
                                     fire_toast_action(app, act.clone(), acts);
                                 }

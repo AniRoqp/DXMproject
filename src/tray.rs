@@ -32,10 +32,10 @@ use crate::types::Msg;
 const RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_REG_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const STARTUP_VALUE_NAME: &str = "RustBlox";
+const STARTUP_VALUE_NAME: &str = "DXMproject";
 
-const TRAY_WINDOW_CLASS: &str = "RustBloxTrayHostWindow";
-const TRAY_WINDOW_TITLE: &str = "RustBloxTrayHost";
+const TRAY_WINDOW_CLASS: &str = "DXMprojectTrayHostWindow";
+const TRAY_WINDOW_TITLE: &str = "DXMprojectTrayHost";
 const TRAY_ICON_UID: u32 = 1;
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -75,7 +75,7 @@ impl Default for TrayState {
             enabled: true,
             window_visible: true,
             status_line: "Idle".to_string(),
-            tooltip: "RustBlox".to_string(),
+            tooltip: "DXMproject".to_string(),
             discord_rpc_enabled: true,
         }
     }
@@ -104,7 +104,7 @@ impl TrayController {
         let hwnd_bg = Arc::clone(&hwnd);
         let shared_bg = Arc::clone(&shared);
         let join = thread::Builder::new()
-            .name("rustblox-tray".to_string())
+            .name("dxmproject-tray".to_string())
             .spawn(move || run_tray_loop(hwnd_bg, shared_bg, tx, ctx))
             .ok();
         Self {
@@ -187,7 +187,7 @@ impl Drop for TrayController {
 pub fn clamp_tray_tooltip(raw: &str) -> String {
     let trimmed = raw.trim();
     let src = if trimmed.is_empty() {
-        "RustBlox"
+        "DXMproject"
     } else {
         trimmed
     };
@@ -275,7 +275,7 @@ pub fn set_windows_startup(enabled: bool, start_minimized: bool) -> Result<(), S
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if enabled {
         let exe = env::current_exe()
-            .map_err(|e| format!("Could not determine RustBlox executable path: {e}"))?;
+            .map_err(|e| format!("Could not determine DXMproject executable path: {e}"))?;
         let (run_key, _) = hkcu
             .create_subkey_with_flags(RUN_REG_PATH, KEY_WRITE)
             .map_err(|e| format!("Could not open Windows Startup registry key: {e}"))?;
@@ -315,7 +315,7 @@ pub fn sync_windows_startup_path_if_enabled(start_minimized: bool) {
     }
 }
 
-/// If another RustBlox instance is already running with Tray Mode active, ask it to
+/// If another DXMproject instance is already running with Tray Mode active, ask it to
 /// restore & focus its window cleanly instead of opening a duplicate window.
 pub fn try_focus_existing_instance() -> bool {
     let cls = wide_nul(TRAY_WINDOW_CLASS);
@@ -353,6 +353,27 @@ struct TrayRuntime {
 
 thread_local! {
     static TRAY_RUNTIME: RefCell<Option<TrayRuntime>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the tray state with the cell left empty. Win32 calls can call straight back into
+/// `tray_wnd_proc`; a borrow held across one of them would panic there and abort the program.
+fn with_runtime<R>(f: impl FnOnce(&mut TrayRuntime) -> R) -> Option<R> {
+    let mut rt = TRAY_RUNTIME.with(|cell| cell.borrow_mut().take())?;
+    let out = f(&mut rt);
+    TRAY_RUNTIME.with(|cell| *cell.borrow_mut() = Some(rt));
+    Some(out)
+}
+
+/// Takes the tray icon down. Safe to call twice.
+unsafe fn close_runtime(hwnd: HWND) {
+    let Some(mut rt) = TRAY_RUNTIME.with(|cell| cell.borrow_mut().take()) else { return };
+    rt.hwnd_slot.store(0, Ordering::Release);
+    unsafe {
+        remove_tray_icon(hwnd, &mut rt.icon_added);
+        if rt.owned_icon && !rt.hicon.is_null() {
+            DestroyIcon(rt.hicon);
+        }
+    }
 }
 
 fn run_tray_loop(
@@ -424,15 +445,7 @@ fn run_tray_loop(
             DispatchMessageW(&msg);
         }
 
-        TRAY_RUNTIME.with(|cell| {
-            if let Some(mut rt) = cell.borrow_mut().take() {
-                remove_tray_icon(hwnd, &mut rt.icon_added);
-                rt.hwnd_slot.store(0, Ordering::Release);
-                if rt.owned_icon && !rt.hicon.is_null() {
-                    DestroyIcon(rt.hicon);
-                }
-            }
-        });
+        close_runtime(hwnd);
     }
 }
 
@@ -475,15 +488,10 @@ unsafe extern "system" fn tray_wnd_proc(
             }
         }
         WM_APP_QUIT | WM_CLOSE => {
-            TRAY_RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    unsafe {
-                        remove_tray_icon(hwnd, &mut rt.icon_added);
-                        rt.hwnd_slot.store(0, Ordering::Release);
-                        DestroyWindow(hwnd);
-                    }
-                }
-            });
+            unsafe {
+                close_runtime(hwnd);
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_DESTROY => {
@@ -521,11 +529,7 @@ fn emit_tray_event(ev: TrayEvent) {
 }
 
 unsafe fn apply_tray_sync(hwnd: HWND, allow_balloon: bool) {
-    TRAY_RUNTIME.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(rt) = borrow.as_mut() else {
-            return;
-        };
+    with_runtime(|rt| {
         let (desired, balloon, shutdown) = match rt.shared.lock() {
             Ok(mut guard) => (
                 guard.desired.clone(),
@@ -612,10 +616,10 @@ unsafe fn show_context_menu(hwnd: HWND) {
         }
 
         if state.window_visible {
-            AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW, wide_nul("Focus RustBlox").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW, wide_nul("Focus DXMproject").as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_HIDE_WINDOW, wide_nul("Minimize to Tray").as_ptr());
         } else {
-            AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW, wide_nul("Open RustBlox").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW, wide_nul("Open DXMproject").as_ptr());
         }
 
         let status_label = if state.status_line.trim().is_empty() {
@@ -645,7 +649,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             wide_nul("Check for Updates").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, CMD_QUIT_APP, wide_nul("Quit RustBlox").as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_QUIT_APP, wide_nul("Quit DXMproject").as_ptr());
 
         let mut pt = POINT { x: 0, y: 0 };
         let _ = GetCursorPos(&mut pt);
@@ -724,7 +728,7 @@ unsafe fn load_tray_hicon() -> (HICON, bool) {
     (fallback, false)
 }
 
-fn wide_nul(s: &str) -> Vec<u16> {
+pub fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -744,35 +748,35 @@ mod tests {
 
     #[test]
     fn builds_and_parses_windows_startup_command() {
-        let p = Path::new(r"C:\Program Files\RustBlox\rustblox.exe");
+        let p = Path::new(r"C:\Program Files\DXMproject\dxmproject.exe");
         let cmd_tray = build_startup_command(p, true);
         assert_eq!(
             cmd_tray,
-            r#""C:\Program Files\RustBlox\rustblox.exe" --tray"#
+            r#""C:\Program Files\DXMproject\dxmproject.exe" --tray"#
         );
         assert_eq!(
             parse_startup_command(&cmd_tray),
-            Some((r"C:\Program Files\RustBlox\rustblox.exe".to_string(), true))
+            Some((r"C:\Program Files\DXMproject\dxmproject.exe".to_string(), true))
         );
 
         let cmd_normal = build_startup_command(p, false);
-        assert_eq!(cmd_normal, r#""C:\Program Files\RustBlox\rustblox.exe""#);
+        assert_eq!(cmd_normal, r#""C:\Program Files\DXMproject\dxmproject.exe""#);
         assert_eq!(
             parse_startup_command(&cmd_normal),
-            Some((r"C:\Program Files\RustBlox\rustblox.exe".to_string(), false))
+            Some((r"C:\Program Files\DXMproject\dxmproject.exe".to_string(), false))
         );
     }
 
     #[test]
     fn detects_start_in_tray_cli_flag() {
-        let args = vec!["rustblox.exe".to_string(), "--tray".to_string()];
+        let args = vec!["dxmproject.exe".to_string(), "--tray".to_string()];
         assert!(should_start_in_tray(&args, true));
         assert!(!should_start_in_tray(&args, false));
 
-        let args_normal = vec!["rustblox.exe".to_string()];
+        let args_normal = vec!["dxmproject.exe".to_string()];
         assert!(!should_start_in_tray(&args_normal, true));
 
-        let args_min = vec!["rustblox.exe".to_string(), "--start-minimized".to_string()];
+        let args_min = vec!["dxmproject.exe".to_string(), "--start-minimized".to_string()];
         assert!(should_start_in_tray(&args_min, true));
     }
 
@@ -785,9 +789,25 @@ mod tests {
         assert!(is_startup_approved_bytes_enabled(&[]));
     }
 
+    /// Closing the window calls back into its own procedure; that used to abort the whole program
+    /// on exit, before the remaining clean-up had run.
+    #[test]
+    fn tray_thread_shuts_down_without_aborting() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let off = TrayState { enabled: false, ..Default::default() };
+        let tray = TrayController::new(off, tx, eframe::egui::Context::default());
+        let start = std::time::Instant::now();
+        while tray.hwnd.load(Ordering::Acquire) == 0 && start.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        assert_ne!(tray.hwnd.load(Ordering::Acquire), 0, "tray window was not created");
+        tray.shutdown();
+        assert_eq!(tray.hwnd.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn clamps_tray_tooltip_length_cleanly() {
-        assert_eq!(clamp_tray_tooltip("  "), "RustBlox");
+        assert_eq!(clamp_tray_tooltip("  "), "DXMproject");
         let long = "a".repeat(200);
         let clamped = clamp_tray_tooltip(&long);
         assert_eq!(clamped.encode_utf16().count(), 127);

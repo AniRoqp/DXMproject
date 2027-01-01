@@ -1,4 +1,4 @@
-﻿use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +8,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText, Sense};
 
-use crate::avatar_3d::{self, Avatar3DState, load_avatar_3d_data};
+use crate::avatar_3d::{Avatar3DState, load_avatar_3d_data};
+use crate::cache::{self, HomeSnapshot};
+use crate::images::{self, RemoteImages};
+use crate::overlay::Overlay;
+use crate::pace::{sync_pace, Presence, REFOCUS_STALE};
 use crate::discord_rpc::{DiscordActivity, DiscordRpcClient, DiscordRpcConfig};
 use crate::fastflags::{load_fastflags, save_fastflags, sync_client_fastflags, FastFlagsConfig};
 use crate::tray::{
@@ -21,15 +25,31 @@ use crate::auth::*;
 use crate::roblox_process::*;
 use crate::api::*;
 use crate::video_preview;
-use crate::ui::widgets::*;
-use crate::ui::menu::*;
+use crate::ui::glass::SkinPixels;
+use crate::ui::shell::{Shell, BAR_H, PAGE_W};
 use crate::updater::*;
 
-pub struct RustBlox {
+/// Pictures and fonts, decoded while the window and the graphics device are still being created.
+pub struct StartupArt {
+    skin: SkinPixels,
+    fonts: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl StartupArt {
+    pub fn load() -> Self {
+        Self { skin: SkinPixels::decode(), fonts: read_system_fonts() }
+    }
+}
+
+pub struct DxmApp {
     pub ctx: egui::Context,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub sid: String,
+    pub images: RemoteImages,
+    pub shell: Shell,
+    snapshot_dirty: bool,
+    snapshot_saved: Instant,
 
     pub page: Page,
     pub back: Page,
@@ -109,15 +129,14 @@ pub struct RustBlox {
     pub next_toast_id: u64,
     pub known_friend_requests: Option<HashSet<u64>>,
     pub last_requests_poll: Option<Instant>,
-    pub update_checked: bool,
     pub notification_history: Vec<NotificationItem>,
     pub roblox_update_available: Option<(String, String)>,
     pub seen_notifications: SeenNotifications,
     pub notified_kill_pids: HashSet<u32>,
     pub last_autokill_toast: Option<Instant>,
-    pub app_update_available: Option<RustBloxRelease>,
+    pub app_update_available: Option<AppRelease>,
     pub app_update_checking: bool,
-    pub app_update_checked: bool,
+    pub app_update_checked: Option<Instant>,
     pub app_update_status: Option<String>,
     pub app_update_downloading: bool,
     pub app_update_progress: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
@@ -142,15 +161,21 @@ pub struct RustBlox {
     pub friend_loading: bool,
     pub friend_err: Option<String>,
 
-    pub avatar_state: Option<AvatarState>,
+    pub wardrobe: crate::wardrobe::Wardrobe,
     pub avatar_palette: Vec<PaletteColor>,
     pub avatar_loading: bool,
-    pub avatar_pending: u32,
-    pub avatar_seq: u64,
     pub avatar_err: Option<String>,
     pub avatar_tab: AvatarTab,
     pub avatar_search: String,
-    pub avatar_color_target: BodyColorTarget,
+    /// Which body part gets the next colour; none means all of them.
+    pub avatar_part: Option<usize>,
+    /// What is typed in the colour and item ID boxes.
+    pub avatar_hex: String,
+    pub avatar_item_id: String,
+    pub avatar_item_loading: bool,
+    /// Accessory whose sliders are open.
+    pub avatar_fitting: Option<u64>,
+    pub avatar_renaming: Option<(u64, String)>,
     pub avatar_items: HashMap<AvatarTab, Vec<AvatarAsset>>,
     pub avatar_cursors: HashMap<AvatarTab, Option<String>>,
     pub avatar_items_loading: Option<AvatarTab>,
@@ -174,8 +199,15 @@ pub struct RustBlox {
     pub game_passes_err: Option<String>,
     pub game_servers_loading: bool,
     pub game_servers_err: Option<String>,
-    pub server_sort: ServerSort,
-    pub server_exclude_full: bool,
+    pub atlas: crate::servers::Atlas,
+    /// Number of the newest server search; older ones stop when it changes.
+    pub server_search: Arc<AtomicU64>,
+    /// The place whose nearest server is being looked for.
+    pub joining_nearest: Option<u64>,
+    pub show_all_regions: bool,
+    pub shelf: crate::robux::Shelf,
+    pub settings_part: usize,
+    pub editor: crate::ui::customize::Editor,
 
     pub wallpaper_tex: Option<(String, egui::TextureHandle)>,
     pub wallpaper_loading: Option<String>,
@@ -190,6 +222,7 @@ pub struct RustBlox {
     pub discord_resolved_games: HashMap<u64, (Game, Option<String>)>,
     pub discord_resolving_places: HashSet<u64>,
     pub tray: TrayController,
+    pub overlay: Overlay,
     pub window_visible: bool,
     pub tray_minimize_balloon_shown: bool,
     pub allow_close_exit: bool,
@@ -206,66 +239,76 @@ pub struct RustBlox {
 }
 
 
-impl RustBlox {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_in_tray: bool) -> Self {
+impl DxmApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_in_tray: bool, art: StartupArt) -> Self {
         let (tx, rx) = channel();
         let sid = new_session_id();
-        let cookie = load_cookie();
+        let cookie = if DEMO { Some("demo".to_owned()) } else { load_cookie() };
         let logged_in = cookie.is_some();
         let mut settings = load_settings();
-        let startup_live = is_windows_startup_enabled();
-        if startup_live {
-            sync_windows_startup_path_if_enabled(settings.start_minimized_to_tray);
+        if DEMO {
+            settings.tray_enabled = false;
+            settings.discord_rpc_enabled = false;
+            settings.auto_close_roblox = false;
+            settings.auto_check_updates = false;
         }
-        if settings.start_with_windows != startup_live {
-            settings.start_with_windows = startup_live;
-            save_settings(&settings);
-        }
+        let settings = settings;
         let tray = TrayController::new(
             TrayState {
-                enabled: settings.tray_enabled,
+                enabled: settings.tray_enabled && !DEMO,
                 window_visible: !start_in_tray,
                 status_line: if logged_in {
                     "Starting session...".to_string()
                 } else {
                     "Not signed in".to_string()
                 },
-                tooltip: "RustBlox".to_string(),
+                tooltip: "DXMproject".to_string(),
                 discord_rpc_enabled: settings.discord_rpc_enabled,
             },
             tx.clone(),
             cc.egui_ctx.clone(),
         );
+        let overlay = Overlay::new(&settings.overlay);
         let saved_accounts = load_accounts();
         let fastflags = load_fastflags();
-        let _ = sync_client_fastflags(&fastflags, settings.target_fps, &[]);
-        install_fonts(&cc.egui_ctx);
+        if !DEMO {
+            probe_system(tx.clone(), cc.egui_ctx.clone(), fastflags.clone(), &settings);
+        }
+        let images = RemoteImages::install(&cc.egui_ctx);
+        crate::ui::glass::install(&cc.egui_ctx, art.skin);
+        install_fonts(&cc.egui_ctx, art.fonts);
         apply_theme(&cc.egui_ctx, &settings);
         let auto_close_flag = Arc::new(AtomicBool::new(settings.auto_close_roblox));
         let watcher_stop = Arc::new(AtomicBool::new(false));
         let last_roblox_launch_ms = Arc::new(AtomicU64::new(0));
-        start_roblox_watcher(
-            tx.clone(),
-            cc.egui_ctx.clone(),
-            Arc::clone(&auto_close_flag),
-            Arc::clone(&watcher_stop),
-            Arc::clone(&last_roblox_launch_ms),
-        );
+        if !DEMO {
+            start_roblox_watcher(
+                tx.clone(),
+                cc.egui_ctx.clone(),
+                Arc::clone(&auto_close_flag),
+                Arc::clone(&watcher_stop),
+                Arc::clone(&last_roblox_launch_ms),
+            );
+        }
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             tx,
             rx,
             sid,
+            images,
+            shell: Shell::default(),
+            snapshot_dirty: false,
+            snapshot_saved: Instant::now(),
             page: if logged_in { Page::Home } else { Page::Login },
             back: Page::Login,
             status: if logged_in {
                 String::new()
             } else {
-                "Sign in with Quick Login to use rustblox.".to_string()
+                "Sign in with Quick Login to use DXMproject.".to_string()
             },
             settings,
-            player_path: find_player(),
-            handler: handler_status(),
+            player_path: None,
+            handler: "Checking...".to_string(),
             cookie,
             quick_login: None,
             search: String::new(),
@@ -331,7 +374,6 @@ impl RustBlox {
             next_toast_id: 0,
             known_friend_requests: None,
             last_requests_poll: None,
-            update_checked: false,
             notification_history: Vec::new(),
             roblox_update_available: None,
             seen_notifications: load_seen_notifications(),
@@ -339,7 +381,7 @@ impl RustBlox {
             last_autokill_toast: None,
             app_update_available: None,
             app_update_checking: false,
-            app_update_checked: false,
+            app_update_checked: None,
             app_update_status: None,
             app_update_downloading: false,
             app_update_progress: None,
@@ -360,15 +402,18 @@ impl RustBlox {
             friend_profile: None,
             friend_loading: false,
             friend_err: None,
-            avatar_state: None,
+            wardrobe: Default::default(),
             avatar_palette: Vec::new(),
             avatar_loading: false,
-            avatar_pending: 0,
-            avatar_seq: 0,
             avatar_err: None,
             avatar_tab: AvatarTab::Wearing,
             avatar_search: String::new(),
-            avatar_color_target: BodyColorTarget::All,
+            avatar_part: None,
+            avatar_hex: String::new(),
+            avatar_item_id: String::new(),
+            avatar_item_loading: false,
+            avatar_fitting: None,
+            avatar_renaming: None,
             avatar_items: HashMap::new(),
             avatar_cursors: HashMap::new(),
             avatar_items_loading: None,
@@ -383,7 +428,10 @@ impl RustBlox {
             avatar_save_outfit_open: false,
             avatar_save_outfit_name: String::new(),
             avatar_outfit_saving: false,
-            avatar_3d: Avatar3DState::default(),
+            avatar_3d: Avatar3DState {
+                gpu: cc.wgpu_render_state.as_ref().and_then(crate::avatar_gpu::AvatarGpu::new),
+                ..Default::default()
+            },
             game_tab: GameTab::About,
             game_extra: None,
             game_media_idx: 0,
@@ -391,8 +439,13 @@ impl RustBlox {
             game_passes_err: None,
             game_servers_loading: false,
             game_servers_err: None,
-            server_sort: ServerSort::Default,
-            server_exclude_full: false,
+            atlas: Default::default(),
+            server_search: Default::default(),
+            joining_nearest: None,
+            show_all_regions: false,
+            shelf: Default::default(),
+            settings_part: 0,
+            editor: Default::default(),
             wallpaper_tex: None,
             wallpaper_loading: None,
             wallpaper_err: None,
@@ -406,6 +459,7 @@ impl RustBlox {
             discord_resolved_games: HashMap::new(),
             discord_resolving_places: HashSet::new(),
             tray,
+            overlay,
             window_visible: !start_in_tray,
             tray_minimize_balloon_shown: false,
             allow_close_exit: false,
@@ -427,11 +481,55 @@ impl RustBlox {
             app.request_wallpaper_load(path);
         }
         if app.cookie.is_some() {
+            app.restore_snapshot();
             app.sync_sorts(true);
             app.sync_saved(true);
             app.sync_auth_session(true);
         }
         app
+    }
+
+    /// Shows the last known home screen right away; the live data replaces it as it arrives.
+    fn restore_snapshot(&mut self) {
+        let Some(snap) = cache::load() else { return };
+        // Links from a recent run are still good. Older ones are asked for again right away.
+        let fresh = now_unix_ms().saturating_sub(snap.saved_ms) < 24 * 3600 * 1000;
+        if fresh {
+            let now = Instant::now();
+            self.requested = snap.wide.keys().map(|id| (*id, now)).collect();
+        }
+        self.wide = snap.wide;
+        self.icon = snap.icon;
+        self.me = snap.me;
+        self.friends = snap.friends;
+        self.recent = snap.recent;
+        self.favs = snap.favs;
+        if !snap.sorts.is_empty() {
+            self.sorts = Some(Ok(snap.sorts));
+        }
+    }
+
+    fn snapshot(&self) -> HomeSnapshot {
+        HomeSnapshot {
+            saved_ms: now_unix_ms(),
+            me: self.me.clone(),
+            friends: self.friends.clone(),
+            sorts: self.sorts.as_ref().and_then(|s| s.as_ref().ok()).cloned().unwrap_or_default(),
+            recent: self.recent.clone(),
+            favs: self.favs.clone(),
+            ..HomeSnapshot::default()
+        }
+        .with_thumbs(&self.wide, &self.icon)
+    }
+
+    /// Writes at most once a minute; `on_exit_cleanup` catches whatever is left.
+    fn maybe_save_snapshot(&mut self) {
+        if self.snapshot_dirty && self.snapshot_saved.elapsed() >= Duration::from_secs(60) {
+            self.snapshot_dirty = false;
+            self.snapshot_saved = Instant::now();
+            let snap = self.snapshot();
+            thread::spawn(move || cache::save(&snap));
+        }
     }
 
     pub fn spawn(&self, job: impl FnOnce() -> Msg + Send + 'static) {
@@ -468,8 +566,15 @@ impl RustBlox {
         self.sid = new_session_id();
         self.sorts_sync_started = Some(Instant::now());
         let sid = self.sid.clone();
-        let cookie = self.cookie.clone();
-        self.spawn(move || Msg::Sorts(fetch_sorts(&sid, cookie.as_deref())));
+        // The demo account has no session, but the charts themselves are public.
+        let cookie = self.cookie.clone().filter(|_| !DEMO);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.spawn(move || {
+            Msg::Sorts(fetch_sorts(&sid, cookie.as_deref(), |first| {
+                let _ = tx.send(Msg::SortsEarly(first));
+                ctx.request_repaint();
+            }))
+        });
     }
 
     pub fn sync_saved(&mut self, force: bool) {
@@ -477,6 +582,10 @@ impl RustBlox {
             return;
         };
         if !force && Self::is_sync_active(&self.saved_sync_started) {
+            return;
+        }
+        if DEMO {
+            self.last_saved_sync = Some(Instant::now());
             return;
         }
         self.saved_sync_started = Some(Instant::now());
@@ -550,6 +659,21 @@ impl RustBlox {
         self.spawn(move || Msg::UpdateCheckResult(manual, check_roblox_update(player.as_deref())));
     }
 
+    /// Asks GitHub for a new version at the start and every few minutes after that, in the tray too.
+    fn look_for_updates(&mut self, ctx: &egui::Context) {
+        if !self.settings.auto_check_updates || RELEASES_REPO.is_none() {
+            return;
+        }
+        let every = crate::updater::CHECK_EVERY;
+        let left = self.app_update_checked.map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()));
+        if left.is_zero() {
+            self.app_update_checked = Some(Instant::now());
+            self.check_app_updates(false);
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+
     pub fn check_app_updates(&mut self, manual: bool) {
         if self.app_update_checking || self.app_update_downloading {
             return;
@@ -559,7 +683,7 @@ impl RustBlox {
         if manual {
             self.app_update_status = Some("Checking GitHub releases...".to_string());
         }
-        self.spawn(move || Msg::AppUpdateCheckResult(manual, check_rustblox_update()));
+        self.spawn(move || Msg::AppUpdateCheckResult(manual, check_app_update()));
     }
 
     pub fn start_app_update_download(&mut self, force_restart: bool) {
@@ -614,6 +738,10 @@ impl RustBlox {
             return;
         }
         self.auth_sync_started = Some(Instant::now());
+        if DEMO {
+            self.spawn(|| Msg::AuthSession(Ok(demo_session())));
+            return;
+        }
         self.spawn(move || Msg::AuthSession(fetch_authenticated_session(&cookie)));
     }
 
@@ -638,54 +766,57 @@ impl RustBlox {
         if self.cookie.is_none() {
             return;
         }
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        let presence = self.presence(ctx);
+        let focused = presence == Presence::Focused;
         let gained_focus = focused && !self.was_focused;
         self.was_focused = focused;
 
-        ctx.request_repaint_after(Duration::from_secs(15));
-
         let on_discovery = matches!(self.page, Page::Home | Page::Charts);
-        let saved_interval = if gained_focus {
-            Duration::from_secs(5)
-        } else if on_discovery {
-            Duration::from_secs(45)
-        } else {
-            Duration::from_secs(90)
-        };
-        let sorts_interval = if gained_focus {
-            Duration::from_secs(10)
-        } else if on_discovery {
-            Duration::from_secs(60)
-        } else {
-            Duration::from_secs(120)
-        };
-        let auth_interval = if gained_focus {
-            Duration::from_secs(8)
-        } else {
-            Duration::from_secs(45)
-        };
+        let mut pace = sync_pace(presence, on_discovery);
+        if gained_focus {
+            pace.saved = pace.saved.min(REFOCUS_STALE);
+            pace.social = pace.social.min(REFOCUS_STALE);
+            pace.requests = pace.requests.min(REFOCUS_STALE);
+        }
 
-        if Self::is_stale(&self.last_saved_sync, &self.saved_sync_started, saved_interval) {
+        if Self::is_stale(&self.last_saved_sync, &self.saved_sync_started, pace.saved) {
             self.sync_saved(false);
         }
-        if Self::is_stale(&self.last_sorts_sync, &self.sorts_sync_started, sorts_interval) {
+        if Self::is_stale(&self.last_sorts_sync, &self.sorts_sync_started, pace.sorts) {
             self.sync_sorts(false);
         }
-        if Self::is_stale(&self.last_auth_sync, &self.auth_sync_started, auth_interval) {
+        if Self::is_stale(&self.last_auth_sync, &self.auth_sync_started, pace.social) {
             self.sync_auth_session(false);
         }
-        let req_interval = if gained_focus {
-            Duration::from_secs(12)
-        } else {
-            Duration::from_secs(45)
+        let due_in = |last: &Option<Instant>, every: Duration| {
+            last.map_or(every, |t| every.saturating_sub(t.elapsed()))
         };
-        let req_stale = self
-            .last_requests_poll
-            .map_or(true, |t| t.elapsed() >= req_interval);
-        if req_stale && !self.social_loading.contains(&SocialTab::Requests) {
+        if due_in(&self.last_requests_poll, pace.requests).is_zero()
+            && !self.social_loading.contains(&SocialTab::Requests)
+        {
             self.last_requests_poll = Some(Instant::now());
             self.load_social_tab(SocialTab::Requests, false);
         }
+
+        // Sleep until the next refresh is due instead of ticking.
+        let next = [
+            due_in(&self.last_saved_sync, pace.saved),
+            due_in(&self.last_sorts_sync, pace.sorts),
+            due_in(&self.last_auth_sync, pace.social),
+            due_in(&self.last_requests_poll, pace.requests),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or_default();
+        ctx.request_repaint_after(next.max(Duration::from_secs(5)));
+    }
+
+    pub fn presence(&self, ctx: &egui::Context) -> Presence {
+        let (minimized, focused) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.minimized.unwrap_or(false), v.focused.unwrap_or(false))
+        });
+        Presence::of(self.window_visible, minimized, focused)
     }
 
     pub fn find_known_game_by_place(&self, pid: u64) -> Option<Game> {
@@ -795,18 +926,88 @@ impl RustBlox {
         let Some(uid) = self.me.as_ref().map(|p| p.user.id) else {
             return;
         };
+        if DEMO {
+            if let Some(look) = &self.wardrobe.look {
+                self.avatar_3d.show(uid, crate::avatar_3d::demo_figure(look));
+            }
+            return;
+        }
         let cookie = self.cookie.clone();
+        let shown = self.avatar_3d.url.clone();
         self.avatar_3d.loading = true;
         self.avatar_3d.reload_pending = false;
         self.avatar_3d.err = None;
         self.spawn(move || {
-            let res = load_avatar_3d_data(uid, cookie.as_deref());
+            let res = load_avatar_3d_data(uid, cookie.as_deref(), shown.as_deref());
             Msg::Avatar3DLoaded(uid, res)
         });
     }
 
+    fn outfit_action(&mut self, run: impl FnOnce(&str) -> Result<String, String> + Send + 'static) {
+        let Some(cookie) = self.cookie.clone().filter(|_| !self.avatar_outfit_saving) else { return };
+        self.avatar_err = None;
+        self.avatar_outfit_saving = true;
+        self.spawn(move || {
+            Msg::OutfitActionDone(if DEMO { Err("The demo can't change outfits.".to_owned()) } else { run(&cookie) })
+        });
+    }
+
+    /// Puts an item on, or takes it off when it is already worn.
+    pub fn toggle_worn(&mut self, item: AvatarAsset) {
+        let stack = self.settings.avatar_stack;
+        let worn = self.wardrobe.look.as_ref().is_some_and(|l| crate::wardrobe::wears(l, item.id));
+        let name = item.name.clone();
+        let done = self.wardrobe.edit(0, |look| {
+            if worn {
+                crate::wardrobe::take_off(look, item.id);
+                Ok(())
+            } else {
+                crate::wardrobe::wear(look, item, stack)
+            }
+        });
+        match done {
+            Ok(()) => {
+                self.avatar_err = None;
+                self.status = format!("{} \"{name}\".", if worn { "Took off" } else { "Put on" });
+                self.avatar_edited();
+            }
+            Err(e) => self.avatar_err = Some(e),
+        }
+    }
+
+    /// Call after every change to the draft.
+    pub fn avatar_edited(&mut self) {
+        if DEMO {
+            self.load_avatar_3d();
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Sends the newest look once the clicking has settled, one request at a time.
+    pub fn save_avatar(&mut self, now_or_never: bool) {
+        if !self.settings.avatar_autosave && !now_or_never {
+            return;
+        }
+        let Some(cookie) = self.cookie.clone() else { return };
+        match self.wardrobe.next_save(Instant::now()) {
+            Ok(Some((from, to))) => self.spawn(move || {
+                let done = crate::wardrobe::save(&cookie, &from, &to);
+                Msg::AvatarSaved(Box::new(to), done)
+            }),
+            Ok(None) => {}
+            Err(wait) => self.ctx.request_repaint_after(wait),
+        }
+    }
+
+    fn reload_avatar_pictures(&mut self) {
+        self.load_avatar_3d();
+        let Some(me) = self.me.as_ref().filter(|_| !DEMO) else { return };
+        let (uid, avatar, face) = (me.user.id, me.avatar.clone(), me.user.headshot.clone());
+        self.spawn(move || Msg::AvatarPictures(fetch_user_renders(uid, [&avatar, &face])));
+    }
+
     pub fn ensure_avatar_loaded(&mut self) {
-        if self.avatar_state.is_none() && !self.avatar_loading {
+        if self.wardrobe.look.is_none() && !self.avatar_loading {
             self.load_avatar();
         }
         if self.avatar_3d.model.is_none() && !self.avatar_3d.loading {
@@ -983,15 +1184,16 @@ impl RustBlox {
         self.friend_profile = None;
         self.friend_loading = false;
         self.friend_err = None;
-        self.avatar_state = None;
+        self.wardrobe = Default::default();
         self.avatar_palette.clear();
         self.avatar_loading = false;
-        self.avatar_pending = 0;
-        self.avatar_seq = 0;
         self.avatar_err = None;
         self.avatar_tab = AvatarTab::Wearing;
         self.avatar_search.clear();
-        self.avatar_color_target = BodyColorTarget::All;
+        self.avatar_part = None;
+        self.avatar_fitting = None;
+        self.avatar_renaming = None;
+        self.avatar_item_loading = false;
         self.avatar_items.clear();
         self.avatar_cursors.clear();
         self.avatar_items_loading = None;
@@ -1006,7 +1208,7 @@ impl RustBlox {
         self.avatar_save_outfit_open = false;
         self.avatar_save_outfit_name.clear();
         self.avatar_outfit_saving = false;
-        self.avatar_3d = Avatar3DState::default();
+        self.avatar_3d.clear();
         self.game_tab = GameTab::About;
         self.game_extra = None;
         self.game_media_idx = 0;
@@ -1014,12 +1216,16 @@ impl RustBlox {
         self.game_passes_err = None;
         self.game_servers_loading = false;
         self.game_servers_err = None;
-        self.server_sort = ServerSort::Default;
-        self.server_exclude_full = false;
+        self.stop_server_search();
+        self.snapshot_dirty = false;
+        cache::clear();
         self.ctx.forget_all_images();
     }
 
     pub fn record_active_account(&mut self, prof: &Profile) {
+        if DEMO {
+            return;
+        }
         let Some(cookie) = self.cookie.as_deref() else {
             return;
         };
@@ -1152,8 +1358,11 @@ impl RustBlox {
                 new.push(id);
             }
         }
-        if !new.is_empty() {
-            self.spawn(move || fetch_thumbs(new));
+        // One job per batch: each fills in as soon as it answers, so a slow one delays only itself.
+        for batch in new.chunks(THUMB_BATCH) {
+            let (wide, icon) = (batch.to_vec(), batch.to_vec());
+            self.spawn(move || fetch_wide_thumbs(&wide));
+            self.spawn(move || fetch_icon_thumbs(&icon));
         }
     }
 
@@ -1201,16 +1410,33 @@ impl RustBlox {
         });
     }
 
-    pub fn poll(&mut self) -> bool {
-        let mut had_messages = false;
+    pub fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
-            had_messages = true;
             let logged_in = self.cookie.is_some();
             match msg {
+                Msg::SystemInfo { player_path, handler, startup_enabled } => {
+                    self.player_path = player_path;
+                    self.handler = handler;
+                    if self.settings.start_with_windows != startup_enabled {
+                        self.settings.start_with_windows = startup_enabled;
+                        save_settings(&self.settings);
+                    }
+                    // Needs to know which Roblox build is installed.
+                    self.check_updates(false);
+                }
+                Msg::SortsEarly(first) => {
+                    if logged_in && !matches!(self.sorts, Some(Ok(_))) {
+                        self.request_thumbs(
+                            first.iter().flat_map(|s| s.games.iter().map(|g| g.universe_id)).collect(),
+                        );
+                        self.sorts = Some(Ok(first));
+                    }
+                }
                 Msg::Sorts(r) => {
                     if !logged_in {
                         continue;
                     }
+                    self.snapshot_dirty = true;
                     self.sorts_sync_started = None;
                     self.last_sorts_sync = Some(Instant::now());
                     match r {
@@ -1222,6 +1448,10 @@ impl RustBlox {
                             if !s.is_empty() {
                                 if self.chart >= s.len() {
                                     self.chart = 0;
+                                }
+                                if DEMO && self.recent.is_empty() {
+                                    self.recent = s[0].games.iter().skip(2).take(10).cloned().collect();
+                                    self.favs = s.last().map_or(Vec::new(), |s| s.games.iter().take(5).cloned().collect());
                                 }
                                 self.sorts = Some(Ok(s));
                             } else if self.sorts.is_none() || matches!(self.sorts, Some(Err(_))) {
@@ -1409,10 +1639,72 @@ impl RustBlox {
                                     ex.servers_loaded = true;
                                 }
                                 self.game_servers_err = None;
+                                let place = match &self.page {
+                                    Page::Game(g) => g.place_id,
+                                    _ => 0,
+                                };
+                                if self.settings.servers.auto_locate && self.joining_nearest.is_none() {
+                                    self.locate_servers(place);
+                                }
                             }
                             Err(e) => {
                                 self.game_servers_err = Some(e);
                             }
+                        }
+                    }
+                }
+                Msg::RegionPing(site, ping) => {
+                    self.atlas.pings.resize(crate::servers::SITES.len(), None);
+                    self.atlas.pings[site] = ping;
+                }
+                Msg::RegionPingsDone => self.atlas.measuring = false,
+                Msg::BlockPicture(id, path) => {
+                    let block = self.settings.layout.home.iter_mut().find(|h| h.id == id).map(|h| &mut h.block);
+                    if let Some(crate::layout::Block::Picture { source, .. }) = block {
+                        *source = path;
+                        save_settings(&self.settings);
+                    }
+                }
+                Msg::RobuxPacks(r) => {
+                    self.shelf.loading = false;
+                    self.shelf.packs = Some(r);
+                }
+                Msg::RobuxRates(r) => self.shelf.rates = Some(r),
+                Msg::StoresRead(r) => {
+                    self.shelf.reading_stores = false;
+                    match r {
+                        Ok(s) => {
+                            let n = s.prices.iter().flatten().count();
+                            self.status = format!("Read the prices of {n} countries just now.");
+                            self.shelf.stores = Some(s);
+                        }
+                        Err(e) => self.status = format!("The App Store pages could not be read: {e}"),
+                    }
+                }
+                Msg::ServerPlace(job, place) => {
+                    self.atlas.asking.remove(&job);
+                    self.atlas.places.insert(job, place);
+                }
+                Msg::LocateDone(n, note) => {
+                    if n == self.server_search.load(Ordering::Relaxed) {
+                        self.atlas.asking.clear();
+                        self.atlas.note = note;
+                    }
+                }
+                Msg::NearestFound(n, place, found) => {
+                    if n != self.server_search.load(Ordering::Relaxed) || !logged_in {
+                        continue;
+                    }
+                    self.joining_nearest = None;
+                    match found {
+                        Ok((job, site, ms)) => {
+                            let city = crate::servers::SITES[site].label();
+                            self.status = format!("Joining a server in {city}, about {ms:.0} ms away.");
+                            self.launch_server(place, job);
+                        }
+                        Err(e) => {
+                            self.status = format!("{e} Roblox picks the server instead.");
+                            self.launch_place_id(place);
                         }
                     }
                 }
@@ -1463,6 +1755,7 @@ impl RustBlox {
                     }
                     self.saved_sync_started = None;
                     self.last_saved_sync = Some(Instant::now());
+                    self.snapshot_dirty = true;
                     let mut thumb_ids = Vec::new();
 
                     self.just_launched
@@ -1873,7 +2166,10 @@ impl RustBlox {
                     self.avatar_loading = false;
                     match r {
                         Ok((state, palette)) => {
-                            self.avatar_state = Some(state);
+                            self.wardrobe.load(state);
+                            if DEMO {
+                                self.load_avatar_3d();
+                            }
                             if !palette.is_empty() {
                                 self.avatar_palette = palette;
                             }
@@ -1954,77 +2250,55 @@ impl RustBlox {
                         }
                     }
                 }
-                Msg::AvatarApplied(seq, r) => {
+                Msg::AvatarSaved(sent, r) => {
                     if !logged_in {
                         continue;
                     }
-                    self.avatar_pending = self.avatar_pending.saturating_sub(1);
+                    if self.wardrobe.saved(*sent, r) {
+                        self.status = "Avatar saved.".to_string();
+                        self.reload_avatar_pictures();
+                    } else if let Some(e) = &self.wardrobe.problem {
+                        self.status = format!("Avatar not saved: {e}");
+                    }
+                }
+                Msg::AvatarPictures([avatar_url, headshot_url]) => {
+                    let Some(prof) = self.me.as_mut().filter(|_| logged_in) else { continue };
+                    for (old, new) in [(&mut prof.avatar, avatar_url), (&mut prof.user.headshot, headshot_url)] {
+                        if !new.is_empty() && *old != new {
+                            if !old.is_empty() {
+                                self.ctx.forget_image(old);
+                            }
+                            *old = new;
+                        }
+                    }
+                }
+                Msg::AvatarItemFound(r) => {
+                    self.avatar_item_loading = false;
                     match r {
-                        Ok((state, avatar_url, headshot_url, note)) => {
-                            if seq == self.avatar_seq {
-                                self.avatar_state = Some(state);
-                                self.avatar_err = None;
-                            }
-                            if let Some(prof) = &mut self.me {
-                                if !avatar_url.is_empty() {
-                                    if !prof.avatar.is_empty() && prof.avatar != avatar_url {
-                                        self.ctx.forget_image(&prof.avatar);
-                                    }
-                                    prof.avatar = avatar_url;
-                                }
-                                if !headshot_url.is_empty() {
-                                    if !prof.user.headshot.is_empty()
-                                        && prof.user.headshot != headshot_url
-                                    {
-                                        self.ctx.forget_image(&prof.user.headshot);
-                                    }
-                                    prof.user.headshot = headshot_url;
-                                }
-                            }
-                            if seq == self.avatar_seq {
-                                self.status = note;
-                                self.load_avatar_3d();
-                            }
+                        Ok(item) => {
+                            self.avatar_item_id.clear();
+                            self.avatar_err = None;
+                            self.toggle_worn(item);
                         }
-                        Err(e) => {
-                            if seq == self.avatar_seq {
-                                self.avatar_err = Some(e.clone());
-                                self.status = format!("Avatar update failed: {e}");
-                                self.load_avatar();
-                            }
+                        Err(e) => self.avatar_err = Some(e),
+                    }
+                }
+                Msg::OutfitFound(name, r) => {
+                    self.avatar_outfit_saving = false;
+                    let stack = self.settings.avatar_stack;
+                    match r.and_then(|o| self.wardrobe.edit(0, |look| o.put_on(look, stack))) {
+                        Ok(()) => {
+                            self.avatar_err = None;
+                            self.status = format!("Wearing \"{name}\".");
+                            self.avatar_edited();
                         }
+                        Err(e) => self.avatar_err = Some(format!("Could not wear \"{name}\": {e}")),
                     }
                 }
                 Msg::Avatar3DLoaded(uid, res) => {
                     self.avatar_3d.loading = false;
                     match res {
-                        Ok((model, raw_textures)) => {
-                            let is_new_view = self.avatar_3d.model.is_none()
-                                || self.avatar_3d.loaded_user_id != Some(uid);
-                            if is_new_view {
-                                self.avatar_3d.yaw = model.default_yaw;
-                                self.avatar_3d.pitch = 0.05;
-                            }
-                            self.avatar_3d.loaded_user_id = Some(uid);
-                            self.avatar_3d.model = Some(model);
-                            self.avatar_3d.err = None;
-                            self.avatar_3d.textures.clear();
-                            for (hash, bytes) in raw_textures {
-                                if let Ok(img) = image::load_from_memory(&bytes) {
-                                    let size = [img.width() as _, img.height() as _];
-                                    let rgba = img.to_rgba8();
-                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                        size,
-                                        rgba.as_flat_samples().as_slice(),
-                                    );
-                                    self.avatar_3d.textures.push(avatar_3d::LoadedTexture {
-                                        hash,
-                                        image: color_img,
-                                        handle: None,
-                                    });
-                                }
-                            }
-                        }
+                        Ok(loaded) => self.avatar_3d.show(uid, loaded),
                         Err(e) => {
                             self.avatar_3d.err = Some(e);
                         }
@@ -2039,6 +2313,7 @@ impl RustBlox {
                     }
                     self.auth_sync_started = None;
                     self.last_auth_sync = Some(Instant::now());
+                    self.snapshot_dirty = true;
                     match r {
                         Ok((profile, friends)) => {
                             self.status.clear();
@@ -2084,7 +2359,7 @@ impl RustBlox {
                             if e.contains("Session expired") || e.contains("401") || e.contains("403")
                             {
                                 self.sign_out();
-                                self.status = format!("Session expired â€” please sign in again ({e})");
+                                self.status = format!("Session expired — please sign in again ({e})");
                             } else if self.me.is_none() {
                                 self.me_err = Some(e.clone());
                                 self.status = e;
@@ -2333,34 +2608,34 @@ impl RustBlox {
                     match res {
                         Ok(Some(release)) => {
                             let ver = release.version.clone();
-                            let key = format!("rustblox:{}", release.tag_name);
+                            let key = format!("dxmproject:{}", release.tag_name);
                             self.app_update_status = Some(format!("Update available: v{ver}"));
                             self.app_update_available = Some(release.clone());
                             if manual {
-                                self.status = format!("RustBlox v{ver} is available!");
+                                self.status = format!("DXMproject v{ver} is available!");
                             }
                             if self.seen_notifications.update_uploads.insert(key) {
                                 save_seen_notifications(&self.seen_notifications);
                                 self.push_toast(
-                                    NotificationSource::RustBlox,
+                                    NotificationSource::App,
                                     ToastKind::UpdateAvailable,
-                                    format!("RustBlox v{ver} Available"),
+                                    format!("DXMproject v{ver} Available"),
                                     if release.notes.is_empty() {
-                                        "New RustBlox update ready. Click below to update inside Settings."
+                                        "A new version is ready. It closes DXMproject, updates it and opens it again."
                                             .to_string()
                                     } else {
                                         release
                                             .notes
                                             .lines()
                                             .find(|l| !l.trim().is_empty())
-                                            .unwrap_or("New RustBlox update ready.")
+                                            .unwrap_or("New DXMproject update ready.")
                                             .trim()
                                             .chars()
                                             .take(90)
                                             .collect()
                                     },
                                     None,
-                                    Some(("Update in Settings".to_string(), ToastAction::OpenSettings)),
+                                    Some(("Update now".to_string(), ToastAction::UpdateApp)),
                                     None,
                                     10.0,
                                     true,
@@ -2387,7 +2662,7 @@ impl RustBlox {
                             self.app_update_error = if manual { Some(e.clone()) } else { None };
                             if manual {
                                 self.app_update_status = None;
-                                self.status = format!("RustBlox update check failed: {e}");
+                                self.status = format!("DXMproject update check failed: {e}");
                             }
                         }
                     }
@@ -2449,7 +2724,6 @@ impl RustBlox {
                 self.sync_discord_presence();
             }
         }
-        had_messages
     }
 
     pub fn current_card_preview(&self) -> Option<CardPreview<'_>> {
@@ -2500,10 +2774,10 @@ impl RustBlox {
         if !has_cached_video {
             let dwell_passed = self
                 .hover_start
-                .map(|t| now.duration_since(t).as_millis() >= 75)
+                .map(|t| now.duration_since(t).as_millis() >= 450)
                 .unwrap_or(false);
             if !dwell_passed {
-                ctx.request_repaint_after(Duration::from_millis(40));
+                ctx.request_repaint_after(Duration::from_millis(460));
                 return;
             }
         }
@@ -2588,8 +2862,9 @@ impl RustBlox {
         self.game_passes_err = None;
         self.game_servers_loading = false;
         self.game_servers_err = None;
-        self.server_sort = ServerSort::Default;
-        self.server_exclude_full = false;
+        if self.joining_nearest.is_none() {
+            self.stop_server_search();
+        }
         self.page = Page::Game(g);
         self.spawn(move || Msg::Details(games_by_universe(&[uid]).into_iter().next()));
         self.spawn(move || Msg::GameExtraLoaded(Box::new(fetch_game_extra(uid, cookie.as_deref()))));
@@ -2619,7 +2894,7 @@ impl RustBlox {
         } else {
             None
         };
-        let Some(cookie) = self.cookie.clone() else {
+        let Some(cookie) = self.cookie.clone().filter(|_| !DEMO) else {
             return;
         };
         let my_id = self.me.as_ref().map(|p| p.user.id).unwrap_or(0);
@@ -2665,14 +2940,125 @@ impl RustBlox {
             None
         };
         let cookie = self.cookie.clone();
+        let hide_full = self.settings.servers.hide_full;
         self.game_servers_loading = true;
         self.game_servers_err = None;
+        self.measure_pings(false);
         self.spawn(move || {
             Msg::GameServersLoaded(
                 universe_id,
                 append,
-                fetch_game_servers(place_id, cursor.as_deref(), cookie.as_deref()),
+                fetch_game_servers(place_id, cursor.as_deref(), cookie.as_deref().filter(|_| !DEMO), hide_full),
             )
+        });
+    }
+
+    /// Times the way to every data centre, unless that was done already.
+    pub fn measure_pings(&mut self, again: bool) {
+        if self.atlas.measuring || (!again && !self.atlas.pings.is_empty()) {
+            return;
+        }
+        self.atlas.measuring = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.spawn(move || {
+            crate::servers::measure_all(|site, ping| {
+                let _ = tx.send(Msg::RegionPing(site, ping));
+                ctx.request_repaint();
+            });
+            Msg::RegionPingsDone
+        });
+    }
+
+    pub fn stop_server_search(&mut self) {
+        self.server_search.fetch_add(1, Ordering::Relaxed);
+        self.atlas.asking.clear();
+        self.joining_nearest = None;
+    }
+
+    /// Asks where the servers on the page are, one by one, up to the limit from the settings.
+    pub fn locate_servers(&mut self, place_id: u64) {
+        let Some(cookie) = self.cookie.clone() else { return };
+        let Some(ex) = &self.game_extra else { return };
+        let mut open: Vec<&ServerItem> = ex.servers.iter().filter(|s| !self.atlas.places.contains_key(&s.id)).collect();
+        open.sort_by_key(|s| s.ping.unwrap_or(u64::MAX));
+        let jobs: Vec<String> = open.iter().map(|s| s.id.clone()).take(self.settings.servers.scan as usize).collect();
+        if DEMO {
+            // Roblox only answers this to signed-in players.
+            for (i, job) in jobs.into_iter().enumerate() {
+                self.atlas.places.insert(job, crate::servers::Whereabouts::Site([0, 0, 1, 0, 3, 11][i % 6]));
+            }
+            self.atlas.note = Some("Demo: the cities are examples. Sign in to see the real ones.".to_owned());
+            return;
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.stop_server_search();
+        self.atlas.note = None;
+        self.atlas.asking = jobs.iter().cloned().collect();
+        let (mine, newest) = (self.server_search.load(Ordering::Relaxed), self.server_search.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            let note = crate::servers::locate_each(place_id, &jobs, &cookie, |job, place| {
+                let _ = tx.send(Msg::ServerPlace(job.to_owned(), place));
+                ctx.request_repaint();
+                newest.load(Ordering::Relaxed) == mine
+            });
+            let _ = tx.send(Msg::LocateDone(mine, note));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Looks through open servers until the nearest data centre has one, then joins it.
+    pub fn join_nearest(&mut self, place_id: u64) {
+        let Some(cookie) = self.cookie.clone() else { return };
+        if DEMO {
+            self.status = "The demo can't join games.".to_owned();
+            return;
+        }
+        self.stop_server_search();
+        self.joining_nearest = Some(place_id);
+        self.status = "Looking for the nearest server...".to_owned();
+        let (mine, newest) = (self.server_search.load(Ordering::Relaxed), self.server_search.clone());
+        let config = self.settings.servers.clone();
+        let mut atlas = crate::servers::Atlas {
+            // Half a measurement could name the wrong city.
+            pings: if self.atlas.measuring { Vec::new() } else { self.atlas.pings.clone() },
+            places: self.atlas.places.clone(),
+            ..Default::default()
+        };
+        let tx = self.tx.clone();
+        self.spawn(move || {
+            let mut find = || -> Result<(String, usize, f32), String> {
+                if atlas.pings.is_empty() {
+                    atlas.pings = crate::servers::measure_all(|site, ping| {
+                        let _ = tx.send(Msg::RegionPing(site, ping));
+                    });
+                }
+                let first = atlas.nearest().first().map(|n| n.0).ok_or("No Roblox data centre answered.")?;
+                let (list, _) = fetch_game_servers(place_id, None, Some(&cookie), true)?;
+                // Roblox's own number is lower for servers near their players, who are mostly near
+                // you too: a good order to ask in.
+                let mut order: Vec<&ServerItem> = list.iter().collect();
+                order.sort_by_key(|s| s.ping.unwrap_or(u64::MAX));
+                let jobs: Vec<String> = order
+                    .iter()
+                    .filter(|s| !atlas.places.contains_key(&s.id))
+                    .map(|s| s.id.clone())
+                    .take(config.scan as usize)
+                    .collect();
+                let note = crate::servers::locate_each(place_id, &jobs, &cookie, |job, place| {
+                    atlas.places.insert(job.to_owned(), place.clone());
+                    let _ = tx.send(Msg::ServerPlace(job.to_owned(), place));
+                    let there = atlas.best(&list, &config).and_then(|s| atlas.site(&s.id));
+                    there != Some(first) && newest.load(Ordering::Relaxed) == mine
+                });
+                let best = atlas.best(&list, &config).ok_or_else(|| note.unwrap_or("No open server with a known place.".to_owned()))?;
+                let site = atlas.site(&best.id).ok_or("That server moved.")?;
+                Ok((best.id.clone(), site, atlas.ping_to(site).map_or(0.0, |p| p.typical)))
+            };
+            let found = find();
+            Msg::NearestFound(mine, place_id, found)
         });
     }
 
@@ -2744,7 +3130,11 @@ impl RustBlox {
         }
         self.status = "Getting launch ticket...".to_string();
         self.note_discord_game_launch(g.place_id, Some(g.clone()));
-        self.launch_place_id(g.place_id);
+        if self.settings.servers.play_nearest {
+            self.join_nearest(g.place_id);
+        } else {
+            self.launch_place_id(g.place_id);
+        }
         self.record_recent_game(g.clone());
     }
 
@@ -2820,15 +3210,16 @@ impl RustBlox {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let p = pal(ui);
+                // Opaque: the page behind must not show through the text.
                 egui::Frame::new()
-                    .fill(p.card_bg)
-                    .stroke(egui::Stroke::new(1.2, p.border))
-                    .corner_radius(16)
+                    .fill(p.window_bg)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(p.corner_radius)
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_width(modal_w);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Open or Add Game by Link").size(18.0).strong());
+                            ui.label(RichText::new("Open or Add Game by Link").font(crate::theme::bold(18.0)));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2858,14 +3249,14 @@ impl RustBlox {
                         egui::Frame::new()
                             .fill(p.surface_bg)
                             .stroke(egui::Stroke::new(1.2, p.text_border))
-                            .corner_radius(10)
+                            .corner_radius(14)
                             .inner_margin(egui::Margin::symmetric(12, 9))
                             .show(ui, |ui| {
                                 ui.set_width((modal_w - 26.0).max(200.0));
                                 let resp = ui.add_enabled(
                                     !self.manual_game_loading,
                                     egui::TextEdit::singleline(&mut self.manual_game_input)
-                                        .frame(egui::Frame::NONE)
+                                        .frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER)
                                         .hint_text(
                                             "https://www.roblox.com/games/2753915549/... or Place ID",
                                         )
@@ -2924,35 +3315,29 @@ impl RustBlox {
                                     "Play"
                                 };
                                 let play_btn = egui::Button::image_and_text(
-                                    egui::Image::new(egui::include_image!("../assets/icon_play.png"))
-                                        .fit_to_exact_size(egui::vec2(14.0, 14.0))
+                                    crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Play, 18.9)
                                         .tint(egui::Color32::WHITE),
                                     RichText::new(play_label)
-                                        .size(13.0)
-                                        .strong()
+                                        .font(crate::theme::bold(13.0))
                                         .color(egui::Color32::WHITE),
                                 )
-                                .fill(GREEN)
-                                .corner_radius(10)
+                                .fill(BLUE)
+                                .corner_radius(14)
                                 .min_size(egui::vec2(0.0, 34.0));
                                 if ui.add(play_btn).clicked() {
                                     trigger_intent = Some(ManualGameIntent::Play);
                                 }
 
                                 let fav_btn = egui::Button::image_and_text(
-                                    egui::Image::new(egui::include_image!(
-                                        "../assets/icon_bookmark.png"
-                                    ))
-                                    .fit_to_exact_size(egui::vec2(13.0, 13.0))
+                                    crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Star, 17.6)
                                     .tint(p.muted),
                                     RichText::new("Put in Favorites")
-                                        .size(13.0)
-                                        .strong()
+                                        .font(crate::theme::bold(13.0))
                                         .color(p.text),
                                 )
                                 .fill(p.surface_bg)
                                 .stroke(egui::Stroke::new(1.0, p.border))
-                                .corner_radius(10)
+                                .corner_radius(14)
                                 .min_size(egui::vec2(0.0, 34.0));
                                 if ui.add(fav_btn).clicked() {
                                     trigger_intent = Some(ManualGameIntent::Favorite);
@@ -2960,13 +3345,12 @@ impl RustBlox {
 
                                 let open_btn = egui::Button::new(
                                     RichText::new("Open Page")
-                                        .size(13.0)
-                                        .strong()
+                                        .font(crate::theme::bold(13.0))
                                         .color(p.text),
                                 )
                                 .fill(p.surface_bg)
                                 .stroke(egui::Stroke::new(1.0, p.border))
-                                .corner_radius(10)
+                                .corner_radius(14)
                                 .min_size(egui::vec2(0.0, 34.0));
                                 if ui.add(open_btn).clicked() {
                                     trigger_intent = Some(ManualGameIntent::Open);
@@ -2974,7 +3358,7 @@ impl RustBlox {
                             });
                             if self.manual_game_loading {
                                 ui.add_space(4.0);
-                                ui.spinner();
+                                crate::ui::widgets::loader(ui, 16.0);
                             }
                         });
                     });
@@ -3015,29 +3399,17 @@ impl RustBlox {
     }
 
     pub fn open_wallpaper_picker(&mut self) {
-        self.spawn(|| {
-            use std::os::windows::process::CommandExt;
-            let script = concat!(
-                "Add-Type -AssemblyName System.Windows.Forms;",
-                "$d = New-Object System.Windows.Forms.OpenFileDialog;",
-                "$d.Title = 'Select Background Wallpaper';",
-                "$d.Filter = 'Image Files|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All Files|*.*';",
-                "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
-                "Write-Output $d.FileName }"
-            );
-            let out = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Sta", "-Command", script])
-                .creation_flags(0x08000000)
-                .output();
-            let picked = out.ok().and_then(|o| {
-                if !o.status.success() {
-                    return None;
-                }
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if s.is_empty() { None } else { Some(s) }
-            });
-            Msg::WallpaperPicked(picked)
+        self.spawn(|| Msg::WallpaperPicked(ask_for_picture()));
+    }
+
+    pub fn pick_picture(&mut self, block: u32) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            if let Some(path) = ask_for_picture() {
+                let _ = tx.send(Msg::BlockPicture(block, path));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -3051,7 +3423,10 @@ impl RustBlox {
 
     pub fn enforce_ram_cache_budget(&mut self, manual_trim: bool) {
         let max_videos = crate::telemetry::max_video_cache_for_ram_limit(self.settings.ram_limit_mb);
+        // A quarter of the allowance for pictures; the rest is fonts, the UI and the graphics driver.
+        self.images.set_budget_mb(self.settings.ram_limit_mb.map_or(96, |mb| (mb / 4).clamp(24, 160) as usize));
         if manual_trim {
+            self.images.clear_unused();
             self.active_video_texture = None;
             self.decoded_videos.clear();
             self.video_lru.clear();
@@ -3059,9 +3434,9 @@ impl RustBlox {
             self.last_ram_trim_check = Some(Instant::now());
             let _ = crate::telemetry::trim_process_memory();
             if let Some(mb) = crate::telemetry::current_process_ram_mb() {
-                self.status = format!("Trimmed RustBlox RAM ({mb:.0} MB in use)");
+                self.status = format!("Trimmed DXMproject RAM ({mb:.0} MB in use)");
             } else {
-                self.status = "Trimmed RustBlox RAM caches".to_string();
+                self.status = "Trimmed DXMproject RAM caches".to_string();
             }
             return;
         }
@@ -3163,8 +3538,8 @@ impl RustBlox {
                 .unwrap_or_else(|| "Playing Roblox".to_string());
             let state = match known_game.as_ref() {
                 Some(g) if !g.creator.trim().is_empty() => format!("By {}", g.creator),
-                _ if self.active_roblox_place_id.is_none() => "Launching via RustBlox".to_string(),
-                _ => "In-game via RustBlox".to_string(),
+                _ if self.active_roblox_place_id.is_none() => "Launching via DXMproject".to_string(),
+                _ => "In-game via DXMproject".to_string(),
             };
             let large_text = known_game
                 .as_ref()
@@ -3205,13 +3580,14 @@ impl RustBlox {
                 Page::Profile | Page::Friend(_) => ("Viewing Profile".to_string(), None, None),
                 Page::AddFriend => ("Adding Friends".to_string(), None, None),
                 Page::Notifications => ("Notifications".to_string(), None, None),
+                Page::Robux => ("Robux".to_string(), None, None),
                 Page::Settings => ("Settings".to_string(), None, None),
                 Page::Login => ("Signing in".to_string(), None, None),
             };
             self.discord_rpc.sync(
                 cfg,
                 Some(DiscordActivity {
-                    details: "Browsing RustBlox".to_string(),
+                    details: "Browsing DXMproject".to_string(),
                     state,
                     start_epoch_secs: self.app_started_epoch_secs,
                     large_image,
@@ -3243,10 +3619,10 @@ impl RustBlox {
             (None, None) => "Not signed in".to_string(),
         };
         let tooltip = match (&playing_name, &user_tag) {
-            (Some(game), Some(user)) => format!("RustBlox ({user}) — Playing {game}"),
-            (Some(game), None) => format!("RustBlox — Playing {game}"),
-            (None, Some(user)) => format!("RustBlox — {user}"),
-            (None, None) => "RustBlox".to_string(),
+            (Some(game), Some(user)) => format!("DXMproject ({user}) — Playing {game}"),
+            (Some(game), None) => format!("DXMproject — Playing {game}"),
+            (None, Some(user)) => format!("DXMproject — {user}"),
+            (None, None) => "DXMproject".to_string(),
         };
         TrayState {
             enabled: self.settings.tray_enabled,
@@ -3267,7 +3643,7 @@ impl RustBlox {
         self.sync_tray_state();
         if show_balloon && self.settings.tray_enabled {
             self.tray.show_balloon(
-                "RustBlox is still running",
+                "DXMproject is still running",
                 "Minimized to the system tray. Right-click the icon to quit.",
             );
         }
@@ -3292,70 +3668,81 @@ impl RustBlox {
         self.ctx.request_repaint();
     }
 
-    pub fn paint_app_background(&self, ctx: &egui::Context) {
-        if self.settings.bg_mode == BgMode::ThemeDefault {
-            return;
-        }
-        let screen_rect = ctx.input(|i| i.content_rect());
-        if !screen_rect.is_positive() {
-            return;
-        }
-        let painter = ctx.layer_painter(egui::LayerId::background());
-        match self.settings.bg_mode {
-            BgMode::ThemeDefault => {}
-            BgMode::SolidColor => {
-                let [r, g, b] = self.settings.bg_color;
-                painter.rect_filled(screen_rect, 0.0, egui::Color32::from_rgb(r, g, b));
-            }
-            BgMode::Wallpaper => {
-                let base = Palette::of(self.settings.dark).bg;
-                painter.rect_filled(screen_rect, 0.0, base);
-                if let Some((_, tex)) = &self.wallpaper_tex {
-                    let img_sz = tex.size_vec2();
-                    let uv = if img_sz.x > 0.0 && img_sz.y > 0.0 {
-                        let win_aspect = screen_rect.width() / screen_rect.height().max(1.0);
-                        let img_aspect = img_sz.x / img_sz.y;
-                        if img_aspect > win_aspect {
-                            let u_span = (win_aspect / img_aspect).clamp(0.01, 1.0);
-                            let u_pad = (1.0 - u_span) * 0.5;
-                            egui::Rect::from_min_max(
-                                egui::pos2(u_pad, 0.0),
-                                egui::pos2(1.0 - u_pad, 1.0),
-                            )
-                        } else {
-                            let v_span = (img_aspect / win_aspect).clamp(0.01, 1.0);
-                            let v_pad = (1.0 - v_span) * 0.5;
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, v_pad),
-                                egui::pos2(1.0, 1.0 - v_pad),
-                            )
-                        }
-                    } else {
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
-                    };
-                    painter.image(tex.id(), screen_rect, uv, egui::Color32::WHITE);
-
-                    let alpha = (self.settings.bg_overlay.clamp(0.0, 0.85) * 255.0).round() as u8;
-                    if alpha > 0 {
-                        let scrim = if self.settings.dark {
-                            egui::Color32::from_rgba_unmultiplied(12, 14, 19, alpha)
-                        } else {
-                            egui::Color32::from_rgba_unmultiplied(248, 250, 252, alpha)
-                        };
-                        painter.rect_filled(screen_rect, 0.0, scrim);
-                    }
-                }
-            }
-        }
-    }
-
 }
 
-impl eframe::App for RustBlox {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.poll() {
-            ctx.request_repaint();
+/// Work that used to hold up the first frame: registry reads, scanning for Roblox, rewriting its
+/// client settings, and trimming the image cache.
+fn probe_system(tx: Sender<Msg>, ctx: egui::Context, flags: FastFlagsConfig, settings: &Settings) {
+    let (target_fps, start_minimized) = (settings.target_fps, settings.start_minimized_to_tray);
+    thread::spawn(move || {
+        let startup_enabled = is_windows_startup_enabled();
+        if startup_enabled {
+            sync_windows_startup_path_if_enabled(start_minimized);
         }
+        let _ = tx.send(Msg::SystemInfo {
+            player_path: find_player(),
+            handler: handler_status(),
+            startup_enabled,
+        });
+        ctx.request_repaint();
+        let _ = sync_client_fastflags(&flags, target_fps, &[]);
+        images::prune_disk_cache();
+    });
+}
+
+/// Three of Roblox's own accounts stand in for friends.
+fn demo_session() -> (Profile, Vec<User>) {
+    let who = |id, presence, location: &str| User {
+        id,
+        name: String::new(),
+        display: String::new(),
+        headshot: String::new(),
+        presence,
+        location: location.to_owned(),
+        place_id: (presence == 2).then_some(1818),
+        verified: false,
+    };
+    let mut users = vec![who(156, 2, "Crossroads"), who(2, 1, ""), who(3, 3, ""), who(1, 0, "")];
+    enrich_users(&mut users, None);
+    let mut user = users.pop().unwrap_or_default();
+    user.name = "demo".to_owned();
+    user.display = "Demo Player".to_owned();
+    (Profile { user, friends: 128, avatar: String::new(), robux: Some(12_345) }, users)
+}
+
+/// Runs the app as a made-up account with public charts: no session, tray, registry or Roblox
+/// process access. For screenshots and benchmarks.
+pub const DEMO: bool = cfg!(feature = "demo");
+
+impl DxmApp {
+    fn page(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        if self.cookie.is_none() {
+            return self.page_login(ui, acts);
+        }
+        match self.page.clone() {
+            Page::Home => self.page_home(ui, acts),
+            Page::Charts => self.page_charts(ui, acts),
+            Page::Search => self.page_search(ui, acts),
+            Page::Game(g) => self.page_game(ui, &g, acts),
+            Page::Friend(u) => self.page_friend(ui, &u, acts),
+            Page::AddFriend => self.page_add_friend(ui, acts),
+            Page::Profile => self.page_my_profile(ui, acts),
+            Page::Avatar => self.page_avatar(ui, acts),
+            Page::Notifications => self.page_notifications(ui, acts),
+            Page::Robux => self.page_robux(ui, acts),
+            Page::Settings => self.page_settings(ui, acts),
+            Page::Login => self.page_login(ui, acts),
+        }
+    }
+}
+
+impl eframe::App for DxmApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        self.save_avatar(false);
+        self.save_layout(false);
+        self.look_for_updates(ctx);
+        self.maybe_save_snapshot();
         if self.pending_start_in_tray_frames > 0 {
             self.pending_start_in_tray_frames -= 1;
             if self.pending_start_in_tray_frames == 0 {
@@ -3377,16 +3764,6 @@ impl eframe::App for RustBlox {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if !self.update_checked {
-            self.update_checked = true;
-            self.check_updates(false);
-        }
-        if !self.app_update_checked {
-            self.app_update_checked = true;
-            if self.settings.auto_check_updates {
-                self.check_app_updates(false);
-            }
-        }
         self.maybe_auto_sync(ui.ctx());
         if matches!(self.page, Page::Settings) {
             let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
@@ -3417,517 +3794,55 @@ impl eframe::App for RustBlox {
             }
         }
         self.paint_app_background(ui.ctx());
+        if !self.settings.native_frame {
+            crate::ui::frame::window_frame(ui);
+        }
+        if self.boot_screen(ui) {
+            if !self.settings.native_frame {
+                crate::ui::frame::window_edges(ui.ctx());
+            }
+            return;
+        }
+        self.track_page(ui);
         let logged_in = self.cookie.is_some();
-        let p = pal(ui);
-        let chrome_fill = panel_chrome_fill(ui, &self.settings);
-        let central_fill = if self.settings.bg_mode == BgMode::ThemeDefault {
-            p.bg
-        } else {
-            egui::Color32::TRANSPARENT
-        };
         let mut acts: Vec<Action> = Vec::new();
         let mut do_search = false;
-        let mut toggle_theme = false;
-        let mut refresh_auth = false;
         let mut tele_actions = crate::telemetry::TelemetryActions::default();
-
-        // Left sidebar (only shown when logged in)
         if logged_in {
-            let unread_notifs = self
-                .notification_history
-                .iter()
-                .filter(|n| !n.read)
-                .count();
-            egui::Panel::left("nav")
-                .resizable(false)
-                .exact_size(78.0)
-                .show_separator_line(self.settings.glass_edition)
-                .frame(egui::Frame::new().fill(chrome_fill).inner_margin(4))
-                .show(ui, |ui| {
-                    ui.add_space(10.0);
-                    let page = &self.page;
-                    if nav_item(ui, NavIcon::Home, "Home", matches!(page, Page::Home)) {
-                        acts.push(Action::Go(Page::Home));
-                    }
-                    if nav_item(ui, NavIcon::Charts, "Charts", matches!(page, Page::Charts)) {
-                        acts.push(Action::Go(Page::Charts));
-                    }
-                    if nav_item(ui, NavIcon::Profile, "Profile", matches!(page, Page::Profile)) {
-                        acts.push(Action::Go(Page::Profile));
-                    }
-                    if nav_item(ui, NavIcon::Avatar, "Avatar", matches!(page, Page::Avatar)) {
-                        acts.push(Action::Go(Page::Avatar));
-                    }
-                    if nav_item_badged(
-                        ui,
-                        NavIcon::Notifications,
-                        "Notifications",
-                        matches!(page, Page::Notifications),
-                        unread_notifs,
-                        self.settings.notifications_silent,
-                    ) {
-                        acts.push(Action::Go(Page::Notifications));
-                    }
-                    if nav_item(ui, NavIcon::Settings, "Settings", matches!(page, Page::Settings)) {
-                        acts.push(Action::Go(Page::Settings));
-                    }
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        ui.add_space(6.0);
-                        tele_actions = crate::telemetry::draw_sidebar_telemetry(ui, &mut self.settings);
-                    });
-                });
-        }
-
-        // Top bar
-        egui::Panel::top("top")
-            .resizable(false)
-            .show_separator_line(self.settings.glass_edition)
-            .frame(
-                egui::Frame::new()
-                    .fill(chrome_fill)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let logo_img = ui.add(
-                        egui::Image::new(egui::include_image!("../assets/logo.png"))
-                            .fit_to_exact_size(egui::vec2(30.0, 30.0))
-                            .sense(if logged_in { Sense::click() } else { Sense::hover() }),
-                    );
-                    let logo_lbl = brand_title(ui, 21.0, logged_in);
-                    if logged_in
-                        && (logo_img
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                            || logo_lbl.clicked())
-                    {
-                        acts.push(Action::Go(Page::Home));
-                    }
-
-                    if logged_in {
-                        ui.add_space(20.0);
-                        let url_btn_reserve = 106.0;
-                        let search_w =
-                            (ui.available_width() - 330.0 - url_btn_reserve).clamp(160.0, 400.0);
-                        let search_pad =
-                            ((ui.available_width() - 310.0 - search_w - url_btn_reserve) * 0.5)
-                                .max(8.0);
-                        ui.add_space(search_pad);
-
-                        egui::Frame::new()
-                            .fill(p.surface_bg)
-                            .stroke(egui::Stroke::new(1.2, p.text_border))
-                            .corner_radius(18)
-                            .inner_margin(egui::Margin::symmetric(14, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(search_w);
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Image::new(egui::include_image!(
-                                            "../assets/icon_search.png"
-                                        ))
-                                        .fit_to_exact_size(egui::vec2(14.0, 14.0))
-                                        .tint(p.muted),
-                                    );
-                                    let edit_w = (search_w - 42.0).max(80.0);
-                                    let r = ui.add(
-                                        egui::TextEdit::singleline(&mut self.search)
-                                            .frame(egui::Frame::NONE)
-                                            .hint_text("Search games, Place ID, or link")
-                                            .desired_width(edit_w),
-                                    );
-                                    if r.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
-                                        do_search = true;
-                                    }
-                                    if !self.search.is_empty()
-                                        && ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new("\u{00D7}").size(12.0).color(p.muted),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                    {
-                                        self.search.clear();
-                                    }
-                                });
-                            });
-                        ui.add_space(8.0);
-                        let url_btn = egui::Button::new(
-                            RichText::new("+ Game URL")
-                                .size(12.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .fill(p.surface_bg)
-                        .stroke(egui::Stroke::new(1.2, p.text_border))
-                        .corner_radius(18)
-                        .min_size(egui::vec2(0.0, 30.0));
-                        if ui
-                            .add(url_btn)
-                            .on_hover_text(
-                                "Manually open, play, or add a Roblox game by URL link or Place ID",
-                            )
-                            .clicked()
-                        {
-                            acts.push(Action::OpenManualGame);
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if logged_in {
-                            if let Some(prof) = &self.me {
-                                let p = pal(ui);
-                                let (switch_rect, switch_btn) = ui.allocate_exact_size(
-                                    egui::vec2(22.0, 24.0),
-                                    Sense::click(),
-                                );
-                                if switch_btn.hovered() {
-                                    ui.painter().rect_filled(switch_rect, 6.0, p.hover_bg);
-                                }
-                                let c = switch_rect.center();
-                                let chev_col = if switch_btn.hovered() { p.text } else { p.muted };
-                                ui.painter().line_segment(
-                                    [egui::pos2(c.x - 4.0, c.y - 1.5), egui::pos2(c.x, c.y + 2.5)],
-                                    egui::Stroke::new(1.5, chev_col),
-                                );
-                                ui.painter().line_segment(
-                                    [egui::pos2(c.x, c.y + 2.5), egui::pos2(c.x + 4.0, c.y - 1.5)],
-                                    egui::Stroke::new(1.5, chev_col),
-                                );
-                                let switch_btn = switch_btn.on_hover_text("Accounts & menu");
-
-                                let resp = ui
-                                    .horizontal(|ui| {
-                                        let n = ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let l = ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&prof.user.name).size(13.0).strong(),
-                                                )
-                                                .sense(Sense::click()),
-                                            );
-                                            if prof.user.verified {
-                                                verified_badge_tip(ui, 13.0, "Verified Account");
-                                            }
-                                            l
-                                        })
-                                        .inner;
-                                        let h = thumb_styled(
-                                            ui,
-                                            Some(&prof.user.headshot),
-                                            egui::vec2(28.0, 28.0),
-                                            14,
-                                            true,
-                                        );
-                                        (n.clicked() || h.clicked(), n, h)
-                                    })
-                                    .inner;
-                                if resp.0 {
-                                    acts.push(Action::Go(Page::Profile));
-                                }
-                                let active_uid = prof.user.id;
-                                let saved_list = self.saved_accounts.clone();
-                                let dark_mode = self.settings.dark;
-                                let menu_item =
-                                    |ui: &mut egui::Ui, label: &str, col: Option<egui::Color32>| -> bool {
-                                        let w = ui.available_width();
-                                        let (rect, r) = ui.allocate_exact_size(
-                                            egui::vec2(w, 26.0),
-                                            Sense::click(),
-                                        );
-                                        if r.hovered() {
-                                            ui.painter().rect_filled(rect, 5.0, p.hover_bg);
-                                        }
-                                        ui.painter().text(
-                                            egui::pos2(rect.left() + 8.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            label,
-                                            egui::FontId::proportional(12.5),
-                                            col.unwrap_or(p.text),
-                                        );
-                                        r.clicked()
-                                    };
-                                let mut menu = |ui: &mut egui::Ui| {
-                                    ui.set_width(210.0);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    for acc in &saved_list {
-                                        let is_cur = acc.id == active_uid;
-                                        let (rect, r) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 38.0),
-                                            Sense::click(),
-                                        );
-                                        if r.hovered() && !is_cur {
-                                            ui.painter().rect_filled(rect, 6.0, p.hover_bg);
-                                        } else if is_cur {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                6.0,
-                                                p.selected_bg.gamma_multiply(0.55),
-                                            );
-                                        }
-                                        let mut row_ui = ui.new_child(
-                                            egui::UiBuilder::new().max_rect(
-                                                rect.shrink2(egui::vec2(6.0, 4.0)),
-                                            ),
-                                        );
-                                        row_ui.horizontal(|ui| {
-                                            let _ = thumb_styled(
-                                                ui,
-                                                Some(&acc.headshot),
-                                                egui::vec2(24.0, 24.0),
-                                                12,
-                                                true,
-                                            );
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = -1.0;
-                                                ui.label(
-                                                    RichText::new(&acc.display)
-                                                        .size(12.5)
-                                                        .strong(),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!("@{}", acc.name))
-                                                        .size(10.5)
-                                                        .color(p.muted),
-                                                );
-                                            });
-                                        });
-                                        if is_cur {
-                                            ui.painter().circle_filled(
-                                                egui::pos2(rect.right() - 12.0, rect.center().y),
-                                                3.5,
-                                                GREEN,
-                                            );
-                                        } else if r.clicked() {
-                                            acts.push(Action::SwitchAccount(acc.id));
-                                            ui.close();
-                                        }
-                                    }
-                                    if menu_item(ui, "+ Add account", Some(p.muted)) {
-                                        acts.push(Action::AddAccount);
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if menu_item(ui, "Profile", None) {
-                                        acts.push(Action::Go(Page::Profile));
-                                        ui.close();
-                                    }
-                                    if menu_item(ui, "Avatar", None) {
-                                        acts.push(Action::Go(Page::Avatar));
-                                        ui.close();
-                                    }
-                                    if menu_item(ui, "Settings", None) {
-                                        acts.push(Action::Go(Page::Settings));
-                                        ui.close();
-                                    }
-                                    if menu_item(
-                                        ui,
-                                        if dark_mode {
-                                            "Light mode"
-                                        } else {
-                                            "Dark mode"
-                                        },
-                                        None,
-                                    ) {
-                                        toggle_theme = true;
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if menu_item(ui, "Sign out", Some(RED)) {
-                                        acts.push(Action::SignOut);
-                                        ui.close();
-                                    }
-                                };
-                                egui::Popup::from_toggle_button_response(&switch_btn)
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                    .show(&mut menu);
-                                resp.1.context_menu(&mut menu);
-                                resp.2.context_menu(&mut menu);
-
-                                ui.add_space(6.0);
-                                let rb_text = match prof.robux {
-                                    Some(v) => crate::api::format_commas(v),
-                                    None => "--".to_string(),
-                                };
-                                let rb_gold = if self.settings.dark {
-                                    egui::Color32::from_rgb(245, 194, 66)
-                                } else {
-                                    egui::Color32::from_rgb(184, 126, 8)
-                                };
-                                let rb_frame = egui::Frame::new()
-                                    .fill(p.surface_bg)
-                                    .stroke(egui::Stroke::new(1.0, p.border))
-                                    .corner_radius(15)
-                                    .inner_margin(egui::Margin::symmetric(10, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let (icon_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(15.0, 15.0),
-                                                Sense::hover(),
-                                            );
-                                            draw_robux_icon(
-                                                ui.painter(),
-                                                icon_rect.center(),
-                                                15.0,
-                                                rb_gold,
-                                            );
-                                            ui.label(
-                                                RichText::new(&rb_text)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(p.text),
-                                            );
-                                        });
-                                    });
-                                let rb_tip = prof
-                                    .robux
-                                    .map(|v| {
-                                        format!(
-                                            "{} Robux available — click to open Transactions",
-                                            crate::api::format_commas(v)
-                                        )
-                                    })
-                                    .unwrap_or_else(|| {
-                                        "Robux balance unavailable — right-click to refresh"
-                                            .to_string()
-                                    });
-                                let rb_resp = ui
-                                    .interact(
-                                        rb_frame.response.rect,
-                                        ui.scope_id().with("topbar_robux_pill"),
-                                        Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(rb_tip);
-                                if rb_resp.clicked() {
-                                    acts.push(Action::OpenUrl(
-                                        "https://www.roblox.com/transactions".to_string(),
-                                    ));
-                                }
-                                rb_resp.context_menu(|ui| {
-                                    if ui.button("Open Transactions").clicked() {
-                                        acts.push(Action::OpenUrl(
-                                            "https://www.roblox.com/transactions".to_string(),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if ui.button("Refresh Balance").clicked() {
-                                        refresh_auth = true;
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        } else {
-                            let theme_icon = if self.settings.dark { "Light" } else { "Dark" };
-                            let tbtn = egui::Button::new(
-                                RichText::new(theme_icon).size(12.0).color(p.muted),
-                            )
-                            .fill(p.surface_bg)
-                            .corner_radius(16);
-                            if ui.add(tbtn).on_hover_text("Toggle theme").clicked() {
-                                toggle_theme = true;
-                            }
-                        }
-                    });
-                });
-            });
-
-        // Status bar (only shown when there is an active message)
-        if !self.status.is_empty() {
-            egui::Panel::bottom("status")
+            egui::Panel::top("top")
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(chrome_fill)
-                        .inner_margin(egui::Margin::symmetric(20, 5)),
-                )
+                .exact_size(BAR_H)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| tele_actions = self.top_bar(ui, &mut acts));
+            do_search = self.search_overlay(ui.ctx(), &mut acts);
+        }
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            let view = ui.max_rect();
+            egui::ScrollArea::vertical()
+                .id_salt(self.page_key())
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    small_text(ui, self.status.clone());
+                    let side = ((ui.available_width() - PAGE_W) * 0.5).max(20.0);
+                    let column = egui::Rect::from_min_size(
+                        ui.cursor().min + egui::vec2(side, 8.0),
+                        egui::vec2(ui.available_width() - side * 2.0, view.height() - 36.0),
+                    );
+                    let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(column).id_salt("page"));
+                    self.page(&mut page_ui, &mut acts);
+                    let used = page_ui.min_rect().union(egui::Rect::from_min_size(column.min, egui::Vec2::ZERO));
+                    ui.allocate_space(egui::vec2(ui.available_width(), used.height() + 36.0));
                 });
-        }
+            // Content dissolves under the top bar instead of being cut off by it.
+            if logged_in && pal(ui).liquid {
+                let screen = ui.ctx().input(|i| i.content_rect());
+                let edge = egui::Rect::from_min_size(view.min, egui::vec2(view.width(), 14.0));
+                ui.painter().add(crate::ui::glass::wall_fade(ui.ctx(), screen, edge));
+            }
+        });
+        self.status_pill(ui.ctx());
 
-        // Page content (central panel always last)
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(central_fill)
-                    .inner_margin(egui::Margin::symmetric(22, 6)),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if !logged_in {
-                            self.page_login(ui, &mut acts);
-                        } else {
-                            let page_key: (u8, u64) = match &self.page {
-                                Page::Home => (0, 0),
-                                Page::Charts => (1, self.chart as u64),
-                                Page::Search => (2, 0),
-                                Page::Game(g) => (3, g.universe_id),
-                                Page::Friend(u) => (4, u.id),
-                                Page::AddFriend => (5, 0),
-                                Page::Profile => (6, 0),
-                                Page::Avatar => (7, 0),
-                                Page::Notifications => (8, 0),
-                                Page::Settings => (9, 0),
-                                Page::Login => (10, 0),
-                            };
-                            let anim_state_id = egui::Id::NULL.with("page_transition_state");
-                            let now = ui.input(|i| i.time);
-                            let entered_at = ui.ctx().data_mut(|d| {
-                                let (prev_k, prev_t) = d
-                                    .get_temp::<((u8, u64), f64)>(anim_state_id)
-                                    .unwrap_or((page_key, now));
-                                if prev_k != page_key {
-                                    d.insert_temp(anim_state_id, (page_key, now));
-                                    now
-                                } else {
-                                    d.insert_temp(anim_state_id, (prev_k, prev_t));
-                                    prev_t
-                                }
-                            });
-                            let raw_t = ((now - entered_at) as f32 / 0.16).clamp(0.0, 1.0);
-                            let ease = 1.0 - (1.0 - raw_t).powi(3);
-                            if raw_t < 1.0 {
-                                ui.ctx().request_repaint();
-                            }
-                            if !matches!(self.page, Page::Login) {
-                                ui.add_space((1.0 - ease) * 6.0);
-                                ui.set_opacity(0.45 + 0.55 * ease);
-                            }
-                            match self.page.clone() {
-                                Page::Home => self.page_home(ui, &mut acts),
-                                Page::Charts => self.page_charts(ui, &mut acts),
-                                Page::Search => self.page_search(ui, &mut acts),
-                                Page::Game(g) => self.page_game(ui, &g, &mut acts),
-                                Page::Friend(u) => self.page_friend(ui, &u, &mut acts),
-                                Page::AddFriend => self.page_add_friend(ui, &mut acts),
-                                Page::Profile => self.page_my_profile(ui, &mut acts),
-                                Page::Avatar => self.page_avatar(ui, &mut acts),
-                                Page::Notifications => self.page_notifications(ui, &mut acts),
-                                Page::Settings => self.page_settings(ui, &mut acts),
-                                Page::Login => self.page_login(ui, &mut acts),
-                            }
-                        }
-                    });
-            });
-
-        if toggle_theme {
-            self.settings.dark = !self.settings.dark;
-            save_settings(&self.settings);
-            apply_theme(ui.ctx(), &self.settings);
-        }
-        if refresh_auth {
-            self.sync_auth_session(true);
-        }
         if tele_actions.settings_changed {
             save_settings(&self.settings);
         }
@@ -3941,6 +3856,9 @@ impl eframe::App for RustBlox {
             self.render_manual_game_modal(ui.ctx());
         }
         self.render_notifications(ui.ctx(), &mut acts);
+        if !self.settings.native_frame {
+            crate::ui::frame::window_edges(ui.ctx());
+        }
 
         let hovered_game = acts.iter().find_map(|a| {
             if let Action::HoverGame(uid) = a {
@@ -4037,28 +3955,13 @@ impl eframe::App for RustBlox {
                 }
                 Action::RefreshAvatar => {
                     self.load_avatar();
-                    self.avatar_3d.loaded_user_id = None;
-                    self.load_avatar_3d();
-                    if let Some((uid, cookie)) = self
-                        .me
-                        .as_ref()
-                        .map(|p| p.user.id)
-                        .zip(self.cookie.clone())
-                    {
-                        self.avatar_seq += 1;
-                        self.avatar_pending += 1;
-                        let seq = self.avatar_seq;
-                        self.spawn(move || {
-                            Msg::AvatarApplied(
-                                seq,
-                                finish_avatar_update(
-                                    uid,
-                                    &cookie,
-                                    "Refreshed avatar preview.".to_string(),
-                                ),
-                            )
-                        });
+                    self.avatar_3d.url = None;
+                    if let Some(cookie) = self.cookie.clone().filter(|_| !DEMO) {
+                        self.status = "Asked Roblox to draw your avatar again.".to_string();
+                        // Too many requests in a row are refused; the newest picture still loads.
+                        thread::spawn(move || crate::wardrobe::redraw(&cookie));
                     }
+                    self.reload_avatar_pictures();
                 }
                 Action::RefreshAvatarTab(tab) => {
                     match tab {
@@ -4079,203 +3982,39 @@ impl eframe::App for RustBlox {
                 Action::LoadMoreAvatarTab(tab) => {
                     self.load_avatar_tab(tab, true);
                 }
-                Action::ToggleWearAsset(item) => {
-                    if let (Some(uid), Some(cookie)) =
-                        (self.me.as_ref().map(|p| p.user.id), self.cookie.clone())
-                    {
-                        if let Some(st) = &mut self.avatar_state {
-                            let (next, equipped) = compute_toggled_assets(&st.wearing, &item);
-                            st.wearing = next.clone();
-                            let note = if equipped {
-                                format!("Equipped \"{}\".", item.name)
-                            } else {
-                                format!("Removed \"{}\".", item.name)
-                            };
-                            self.avatar_err = None;
-                            self.avatar_seq += 1;
-                            self.avatar_pending += 1;
-                            let seq = self.avatar_seq;
-                            self.status = if equipped {
-                                format!("Equipped {} â€” syncing render...", item.name)
-                            } else {
-                                format!("Removed {} â€” syncing render...", item.name)
-                            };
-                            self.spawn(move || {
-                                Msg::AvatarApplied(
-                                    seq,
-                                    apply_avatar_assets(uid, &cookie, &next, note),
-                                )
-                            });
-                        }
-                    }
-                }
-                Action::UnequipAccessories => {
-                    if let (Some(uid), Some(cookie)) =
-                        (self.me.as_ref().map(|p| p.user.id), self.cookie.clone())
-                    {
-                        if let Some(st) = &mut self.avatar_state {
-                            let next: Vec<AvatarAsset> = st
-                                .wearing
-                                .iter()
-                                .filter(|a| !matches!(a.asset_type_id, 8 | 41..=47))
-                                .cloned()
-                                .collect();
-                            st.wearing = next.clone();
-                            self.avatar_err = None;
-                            self.avatar_seq += 1;
-                            self.avatar_pending += 1;
-                            let seq = self.avatar_seq;
-                            self.status = "Removed hats & accessories â€” syncing render...".to_string();
-                            self.spawn(move || {
-                                Msg::AvatarApplied(
-                                    seq,
-                                    apply_avatar_assets(
-                                        uid,
-                                        &cookie,
-                                        &next,
-                                        "Removed all hats & accessories.".to_string(),
-                                    ),
-                                )
-                            });
-                        }
+                Action::ToggleWearAsset(item) => self.toggle_worn(item),
+                Action::WearAssetId(id) => {
+                    if !self.avatar_item_loading {
+                        self.avatar_item_loading = true;
+                        self.avatar_err = None;
+                        self.spawn(move || Msg::AvatarItemFound(crate::wardrobe::find_asset(id)));
                     }
                 }
                 Action::WearOutfit(outfit) => {
-                    if let (Some(uid), Some(cookie)) =
-                        (self.me.as_ref().map(|p| p.user.id), self.cookie.clone())
-                    {
+                    if let Some(cookie) = self.cookie.clone().filter(|_| !self.avatar_outfit_saving) {
+                        self.avatar_outfit_saving = true;
                         self.avatar_err = None;
-                        self.avatar_seq += 1;
-                        self.avatar_pending += 1;
-                        let seq = self.avatar_seq;
-                        self.status = format!("Applying outfit \"{}\"...", outfit.name);
+                        self.status = format!("Putting on \"{}\"...", outfit.name);
                         self.spawn(move || {
-                            Msg::AvatarApplied(seq, apply_wear_outfit(uid, &cookie, &outfit))
+                            Msg::OutfitFound(outfit.name, crate::wardrobe::OutfitLook::fetch(outfit.id, &cookie))
                         });
                     }
                 }
                 Action::SaveOutfit(name) => {
-                    if let Some(cookie) = self.cookie.clone() {
-                        if !self.avatar_outfit_saving {
-                            self.avatar_err = None;
-                            self.avatar_outfit_saving = true;
-                            self.status = format!("Saving outfit \"{}\"...", name.trim());
-                            let state = self.avatar_state.clone();
-                            let palette = self.avatar_palette.clone();
-                            self.spawn(move || {
-                                Msg::OutfitActionDone(create_avatar_outfit(
-                                    &cookie, &name, state, &palette,
-                                ))
-                            });
-                        }
+                    if let Some(look) = self.wardrobe.look.clone() {
+                        self.outfit_action(move |cookie| crate::wardrobe::create_outfit(cookie, name.trim(), &look));
                     }
                 }
-                Action::DeleteOutfit(outfit) => {
-                    if let Some(cookie) = self.cookie.clone() {
-                        if !self.avatar_outfit_saving {
-                            self.avatar_err = None;
-                            self.avatar_outfit_saving = true;
-                            self.status = format!("Deleting outfit \"{}\"...", outfit.name);
-                            self.spawn(move || {
-                                Msg::OutfitActionDone(delete_avatar_outfit(&cookie, &outfit))
-                            });
-                        }
+                Action::OverwriteOutfit(o) => {
+                    if let Some(look) = self.wardrobe.look.clone() {
+                        self.outfit_action(move |cookie| crate::wardrobe::overwrite_outfit(cookie, o.id, &o.name, &look));
                     }
                 }
-                Action::SetAvatarType(rig) => {
-                    if let (Some(uid), Some(cookie)) =
-                        (self.me.as_ref().map(|p| p.user.id), self.cookie.clone())
-                    {
-                        if let Some(st) = &mut self.avatar_state {
-                            st.avatar_type = rig.clone();
-                        }
-                        self.avatar_err = None;
-                        self.avatar_seq += 1;
-                        self.avatar_pending += 1;
-                        let seq = self.avatar_seq;
-                        self.status = format!("Switched rig to {rig} â€” syncing render...");
-                        self.spawn(move || {
-                            Msg::AvatarApplied(seq, apply_avatar_type(uid, &cookie, &rig))
-                        });
-                    }
+                Action::RenameOutfit(o, name) => {
+                    self.outfit_action(move |cookie| crate::wardrobe::rename_outfit(cookie, o.id, name.trim()));
                 }
-                Action::SetBodyColorId(color_id) => {
-                    if let (Some(uid), Some(cookie)) =
-                        (self.me.as_ref().map(|p| p.user.id), self.cookie.clone())
-                    {
-                        if let Some(st) = &mut self.avatar_state {
-                            let mut colors = st.colors;
-                            match self.avatar_color_target {
-                                BodyColorTarget::All => {
-                                    colors = BodyColors {
-                                        head: color_id,
-                                        torso: color_id,
-                                        right_arm: color_id,
-                                        left_arm: color_id,
-                                        right_leg: color_id,
-                                        left_leg: color_id,
-                                    };
-                                }
-                                BodyColorTarget::Head => colors.head = color_id,
-                                BodyColorTarget::Torso => colors.torso = color_id,
-                                BodyColorTarget::LeftArm => colors.left_arm = color_id,
-                                BodyColorTarget::RightArm => colors.right_arm = color_id,
-                                BodyColorTarget::LeftLeg => colors.left_leg = color_id,
-                                BodyColorTarget::RightLeg => colors.right_leg = color_id,
-                            }
-                            st.colors = colors;
-                            self.avatar_err = None;
-                            self.avatar_seq += 1;
-                            self.avatar_pending += 1;
-                            let seq = self.avatar_seq;
-                            self.status = "Updating skin tone...".to_string();
-                            self.spawn(move || {
-                                Msg::AvatarApplied(seq, apply_body_colors(uid, &cookie, colors))
-                            });
-                        }
-                    }
-                }
-                Action::ApplyAvatarScales => {
-                    if let (Some(st), Some(uid), Some(cookie)) = (
-                        self.avatar_state.as_ref(),
-                        self.me.as_ref().map(|p| p.user.id),
-                        self.cookie.clone(),
-                    ) {
-                        let scales = st.scales;
-                        self.avatar_err = None;
-                        self.avatar_seq += 1;
-                        self.avatar_pending += 1;
-                        let seq = self.avatar_seq;
-                        self.status = "Updating avatar scales...".to_string();
-                        self.spawn(move || {
-                            Msg::AvatarApplied(seq, apply_avatar_scales(uid, &cookie, scales))
-                        });
-                    }
-                }
-                Action::ResetAvatarScales => {
-                    if let (Some(uid), Some(cookie)) =
-                        (self.me.as_ref().map(|p| p.user.id), self.cookie.clone())
-                    {
-                        let scales = AvatarScales {
-                            height: 1.0,
-                            width: 1.0,
-                            head: 1.0,
-                            depth: 1.0,
-                            proportion: 0.0,
-                            body_type: 0.0,
-                        };
-                        if let Some(st) = &mut self.avatar_state {
-                            st.scales = scales;
-                        }
-                        self.avatar_err = None;
-                        self.avatar_seq += 1;
-                        self.avatar_pending += 1;
-                        let seq = self.avatar_seq;
-                        self.status = "Resetting avatar scales...".to_string();
-                        self.spawn(move || {
-                            Msg::AvatarApplied(seq, apply_avatar_scales(uid, &cookie, scales))
-                        });
-                    }
+                Action::DeleteOutfit(o) => {
+                    self.outfit_action(move |cookie| crate::wardrobe::delete_outfit(cookie, o.id, &o.name));
                 }
                 Action::DismissAvatarErr => {
                     self.avatar_err = None;
@@ -4345,6 +4084,35 @@ impl eframe::App for RustBlox {
                     self.note_discord_game_launch(pid, None);
                     self.launch_server(pid, job_id);
                 }
+                Action::JoinNearest(pid) => {
+                    self.record_recent_place_id(pid);
+                    self.note_discord_game_launch(pid, None);
+                    self.join_nearest(pid);
+                }
+                Action::StopSearching => {
+                    self.stop_server_search();
+                    self.status = "Stopped looking for a server.".to_owned();
+                }
+                Action::MeasurePings => self.measure_pings(true),
+                Action::Customize => {
+                    self.editor.open = true;
+                    self.page = Page::Home;
+                }
+                Action::LoadRobux => {
+                    if !self.shelf.loading {
+                        self.shelf.loading = true;
+                        self.shelf.stores.get_or_insert_with(crate::robux::Stores::load);
+                        self.spawn(|| Msg::RobuxPacks(crate::robux::fetch_packs()));
+                        self.spawn(|| Msg::RobuxRates(crate::robux::Rates::fetch()));
+                    }
+                }
+                Action::ReadStores => {
+                    if !self.shelf.reading_stores {
+                        self.shelf.reading_stores = true;
+                        self.spawn(|| Msg::StoresRead(crate::robux::Stores::refresh()));
+                    }
+                }
+                Action::LocateServers(pid) => self.locate_servers(pid),
                 Action::VoteGame(uid, vote) => {
                     if let Some(cookie) = self.cookie.clone() {
                         let prev = self
@@ -4523,7 +4291,7 @@ impl eframe::App for RustBlox {
                 }
                 Action::Play(g) => self.play(&g),
                 Action::JoinPlace(pid) => {
-                    self.status = "Joining friend...".to_string();
+                    self.status = "Joining...".to_string();
                     self.record_recent_place_id(pid);
                     self.note_discord_game_launch(pid, None);
                     self.launch_place_id(pid);
@@ -4576,12 +4344,45 @@ impl eframe::App for RustBlox {
     }
 }
 
-impl RustBlox {
+/// Windows' own file dialog, for pictures. Waits until the user is done.
+fn ask_for_picture() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let script = concat!(
+        "Add-Type -AssemblyName System.Windows.Forms;",
+        "$d = New-Object System.Windows.Forms.OpenFileDialog;",
+        "$d.Title = 'Choose a picture';",
+        "$d.Filter = 'Image Files|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All Files|*.*';",
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "Write-Output $d.FileName }"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", script])
+        .creation_flags(0x08000000)
+        .output();
+    out.ok().and_then(|o| {
+        if !o.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    })
+}
+
+impl DxmApp {
     fn on_exit_cleanup(&mut self) {
         self.watcher_stop.store(true, Ordering::Relaxed);
         self.auto_close_flag.store(false, Ordering::Relaxed);
         self.tray.shutdown();
+        self.overlay.shutdown();
         self.discord_rpc.shutdown();
+        self.save_layout(true);
+        if DEMO {
+            return;
+        }
+        if self.snapshot_dirty && self.cookie.is_some() {
+            cache::save(&self.snapshot());
+        }
         if self.settings.auto_close_roblox {
             close_tray_roblox_processes();
         }
@@ -4591,11 +4392,12 @@ impl RustBlox {
     }
 }
 
-impl Drop for RustBlox {
+impl Drop for DxmApp {
     fn drop(&mut self) {
         self.watcher_stop.store(true, Ordering::Relaxed);
         self.auto_close_flag.store(false, Ordering::Relaxed);
         self.tray.shutdown();
+        self.overlay.shutdown();
         self.discord_rpc.shutdown();
     }
 }

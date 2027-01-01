@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use serde_json::Value;
 use crate::avatar_3d;
 use crate::video_preview;
@@ -53,12 +53,23 @@ pub struct Settings {
     pub auto_close_roblox: bool,
     pub notifications_silent: bool,
     pub auto_check_updates: bool,
+    pub overlay: crate::overlay::OverlayConfig,
+    /// Accessories and layers go on next to each other instead of replacing the same kind.
+    pub avatar_stack: bool,
+    /// Send avatar changes to Roblox right away.
+    pub avatar_autosave: bool,
+    pub servers: crate::servers::ServerConfig,
+    /// Currency prices are shown in. Empty: whatever Roblox charges here.
+    pub robux_currency: String,
+    pub layout: crate::layout::Layout,
+    /// The grey Windows title bar instead of the app's own.
+    pub native_frame: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            dark: false,
+            dark: true,
             bg_mode: BgMode::ThemeDefault,
             bg_color: [22, 30, 46],
             bg_wallpaper: String::new(),
@@ -75,7 +86,7 @@ impl Default for Settings {
             glass_edition: false,
             glass_opacity: 0.56,
             glass_highlight: 0.72,
-            corner_roundness: 14,
+            corner_roundness: 24,
             discord_rpc_enabled: true,
             discord_rpc_show_idle: true,
             discord_rpc_app_id: String::new(),
@@ -86,6 +97,13 @@ impl Default for Settings {
             auto_close_roblox: true,
             notifications_silent: false,
             auto_check_updates: true,
+            overlay: Default::default(),
+            avatar_stack: true,
+            avatar_autosave: true,
+            servers: Default::default(),
+            robux_currency: String::new(),
+            layout: Default::default(),
+            native_frame: false,
         }
     }
 }
@@ -162,28 +180,6 @@ pub struct GamePassItem {
     pub thumb: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ServerSort {
-    #[default]
-    Default,
-    LowestPing,
-    FewestPlayers,
-    MostPlayers,
-    HighestFps,
-}
-
-impl ServerSort {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::LowestPing => "Lowest Ping",
-            Self::FewestPlayers => "Fewest Players",
-            Self::MostPlayers => "Most Players",
-            Self::HighestFps => "Highest FPS",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ServerItem {
     pub id: String,
@@ -240,7 +236,7 @@ pub struct Profile {
     pub robux: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AvatarAsset {
     pub id: u64,
     pub name: String,
@@ -263,15 +259,9 @@ pub struct AvatarScales {
     pub body_type: f32,
 }
 
+/// Exact colours of head, torso, right arm, left arm, right leg and left leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BodyColors {
-    pub head: u64,
-    pub torso: u64,
-    pub right_arm: u64,
-    pub left_arm: u64,
-    pub right_leg: u64,
-    pub left_leg: u64,
-}
+pub struct BodyColors(pub [[u8; 3]; 6]);
 
 #[derive(Clone, Debug)]
 pub struct OutfitItem {
@@ -283,12 +273,11 @@ pub struct OutfitItem {
 
 #[derive(Clone, Debug)]
 pub struct PaletteColor {
-    pub id: u64,
     pub name: String,
-    pub color: Color32,
+    pub color: [u8; 3],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AvatarState {
     pub avatar_type: String,
     pub scales: AvatarScales,
@@ -435,41 +424,6 @@ impl OutfitFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BodyColorTarget {
-    All,
-    Head,
-    Torso,
-    LeftArm,
-    RightArm,
-    LeftLeg,
-    RightLeg,
-}
-
-impl BodyColorTarget {
-    pub const ALL: [Self; 7] = [
-        Self::All,
-        Self::Head,
-        Self::Torso,
-        Self::LeftArm,
-        Self::RightArm,
-        Self::LeftLeg,
-        Self::RightLeg,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Head => "Head",
-            Self::Torso => "Torso",
-            Self::LeftArm => "L Arm",
-            Self::RightArm => "R Arm",
-            Self::LeftLeg => "L Leg",
-            Self::RightLeg => "R Leg",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct OmniHome {
     pub continue_unis: Option<Vec<u64>>,
@@ -524,16 +478,6 @@ pub struct CardPreview<'a> {
     pub is_loading: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum NavIcon {
-    Home,
-    Charts,
-    Profile,
-    Avatar,
-    Notifications,
-    Settings,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Page {
     Home,
@@ -545,6 +489,7 @@ pub enum Page {
     Profile,
     Avatar,
     Notifications,
+    Robux,
     Settings,
     Login,
 }
@@ -596,7 +541,7 @@ pub enum ToastKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotificationSource {
     RobloxApi,
-    RustBlox,
+    App,
     Process,
 }
 
@@ -604,7 +549,7 @@ impl NotificationSource {
     pub fn label(self) -> &'static str {
         match self {
             NotificationSource::RobloxApi => "Roblox API",
-            NotificationSource::RustBlox => "RustBlox",
+            NotificationSource::App => "DXMproject",
             NotificationSource::Process => "Process",
         }
     }
@@ -614,7 +559,7 @@ impl NotificationSource {
 pub enum ToastAction {
     AcceptFriendRequest { uid: u64, uname: String },
     OpenRequests,
-    OpenSettings,
+    UpdateApp,
     OpenUrl(String),
     KillRoblox,
 }
@@ -673,6 +618,17 @@ pub enum Action {
     GameMediaStep(i32),
     GameMediaSelect(usize),
     JoinServer(u64, String),
+    /// Finds the nearest open server of a place and joins it.
+    JoinNearest(u64),
+    StopSearching,
+    MeasurePings,
+    Customize,
+    /// Reads Roblox's prices and the exchange rates.
+    LoadRobux,
+    /// Reads the App Store page of every country.
+    ReadStores,
+    /// Asks where the listed servers of a place are.
+    LocateServers(u64),
     VoteGame(u64, Option<bool>),
     RefreshServers(u64, u64),
     LoadMoreServers(u64, u64),
@@ -681,14 +637,12 @@ pub enum Action {
     RefreshAvatarTab(AvatarTab),
     LoadMoreAvatarTab(AvatarTab),
     ToggleWearAsset(AvatarAsset),
-    UnequipAccessories,
+    WearAssetId(u64),
     WearOutfit(OutfitItem),
     SaveOutfit(String),
+    OverwriteOutfit(OutfitItem),
+    RenameOutfit(OutfitItem, String),
     DeleteOutfit(OutfitItem),
-    SetAvatarType(String),
-    SetBodyColorId(u64),
-    ApplyAvatarScales,
-    ResetAvatarScales,
     DismissAvatarErr,
     RefreshMyProfile,
     SaveBio(String),
@@ -703,6 +657,14 @@ pub enum Action {
 
 pub enum Msg {
     Sorts(Result<Vec<Sort>, String>),
+    /// First page of `Sorts`, sent early so an empty home screen fills in sooner.
+    SortsEarly(Vec<Sort>),
+    /// Slow startup facts gathered off the UI thread.
+    SystemInfo {
+        player_path: Option<std::path::PathBuf>,
+        handler: String,
+        startup_enabled: bool,
+    },
     Search(String, Result<Vec<Game>, String>),
     Lookup(Result<ResolvedGameLink, String>),
     ManualGameLookup {
@@ -735,14 +697,32 @@ pub enum Msg {
     GameExtraLoaded(Box<GameExtra>),
     GamePassesLoaded(u64, Result<Vec<GamePassItem>, String>),
     GameServersLoaded(u64, bool, Result<(Vec<ServerItem>, Option<String>), String>),
+    /// Data centre and how far it is.
+    RegionPing(usize, Option<crate::servers::Ping>),
+    RegionPingsDone,
+    /// The picture chosen for a block of the home page.
+    BlockPicture(u32, String),
+    RobuxPacks(Result<Vec<crate::robux::Pack>, String>),
+    RobuxRates(Result<crate::robux::Rates, String>),
+    StoresRead(Result<crate::robux::Stores, String>),
+    /// Server id, where it is.
+    ServerPlace(String, crate::servers::Whereabouts),
+    LocateDone(u64, Option<String>),
+    /// Search number, place, and the chosen server with its data centre and distance.
+    NearestFound(u64, u64, Result<(String, usize, f32), String>),
     GameVoteDone(u64, Option<bool>, Result<(), String>),
     GameFavDone(u64, bool, Result<(), String>),
     AvatarLoaded(Result<(AvatarState, Vec<PaletteColor>), String>),
     AvatarInventory(AvatarTab, bool, Result<(Vec<AvatarAsset>, Option<String>), String>),
     AvatarOutfits(u32, Result<(Vec<OutfitItem>, bool), String>),
     OutfitActionDone(Result<String, String>),
-    AvatarApplied(u64, Result<(AvatarState, String, String, String), String>),
-    Avatar3DLoaded(u64, Result<(avatar_3d::Avatar3DModel, Vec<(String, Vec<u8>)>), String>),
+    /// What was sent, and the items Roblox refused.
+    AvatarSaved(Box<AvatarState>, Result<Vec<u64>, String>),
+    /// Full body and headshot.
+    AvatarPictures([String; 2]),
+    AvatarItemFound(Result<AvatarAsset, String>),
+    OutfitFound(String, Result<crate::wardrobe::OutfitLook, String>),
+    Avatar3DLoaded(u64, Result<avatar_3d::Loaded, String>),
     AuthSession(Result<(Profile, Vec<User>), String>),
     QuickLoginCreated {
         code: String,
@@ -767,7 +747,7 @@ pub enum Msg {
     WallpaperPicked(Option<String>),
     WallpaperLoaded(String, Result<egui::ColorImage, String>),
     UpdateCheckResult(bool, Result<Option<(String, String)>, String>),
-    AppUpdateCheckResult(bool, Result<Option<crate::updater::RustBloxRelease>, String>),
+    AppUpdateCheckResult(bool, Result<Option<crate::updater::AppRelease>, String>),
     AppPatchDone(
         String,
         Result<(Option<crate::updater::LiveHotfix>, Option<std::path::PathBuf>), String>,

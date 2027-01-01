@@ -269,7 +269,7 @@ pub fn run_native_with_fallback<F>(
 where
     F: FnMut(&eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>>,
 {
-    let env_override = std::env::var("RUSTBLOX_RENDERER").ok();
+    let env_override = std::env::var("DXM_RENDERER").ok();
     let tiers = launch_tiers(parse_renderer_override(args, env_override.as_deref()));
     let mut errors: Vec<String> = Vec::new();
     let mut last_err: Option<eframe::Error> = None;
@@ -329,7 +329,7 @@ where
 pub fn show_startup_error_dialog(app_name: &str, details: &str, log_path: &str) {
     let title = format!("{app_name} — Unable to Start");
     let body = format!(
-        "RustBlox could not initialize any graphics backend on this PC.\n\n\
+        "DXMproject could not initialize any graphics backend on this PC.\n\n\
          Tried renderers:\n- {details}\n\n\
          Tip: Make sure your GPU drivers are installed/enabled, or try updating DirectX / OpenGL drivers.\n\n\
          Diagnostic log saved to:\n{log_path}"
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn parses_renderer_overrides_and_tier_order() {
-        let args = vec!["rustblox.exe".to_string(), "--renderer=opengl".to_string()];
+        let args = vec!["dxmproject.exe".to_string(), "--renderer=opengl".to_string()];
         let ov = parse_renderer_override(&args, None);
         #[cfg(feature = "glow")]
         let expected_gl = GraphicsTier::GlowOpenGL;
@@ -366,7 +366,7 @@ mod tests {
         assert!(tiers.contains(&GraphicsTier::WgpuDx12SafeWarp));
 
         let args_space = vec![
-            "rustblox.exe".to_string(),
+            "dxmproject.exe".to_string(),
             "--renderer".to_string(),
             "warp".to_string(),
         ];

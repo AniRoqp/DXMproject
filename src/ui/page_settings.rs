@@ -1,23 +1,28 @@
-﻿use std::sync::atomic::Ordering;
-use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
-use crate::app::RustBlox;
+use std::sync::atomic::Ordering;
+use eframe::egui::{self, Color32, RichText, Sense};
+use crate::app::DxmApp;
 use crate::auth::{data_dir, save_settings, write_ids};
 use crate::fastflags::{
     export_effective_flags_json, format_flag_value, import_custom_flags_json, parse_flag_value,
     save_fastflags, sync_client_fastflags, LightingMode, RendererMode,
 };
+use crate::overlay::{Spot, HOTKEY};
 use crate::roblox_process::{
     apply_fps_setting, close_tray_roblox_processes, find_player, handler_status, register, restore,
 };
 use crate::theme::{
     accent_color, apply_theme, card_frame, effective_dark_mode, is_dark_color, pal, Palette,
-    BLUE, GREEN, ORANGE, RED,
+    GREEN, ORANGE, RED,
 };
 use crate::tray::set_windows_startup;
 use crate::types::{Action, BgMode, Settings, TextColorMode};
-use crate::ui::page_login::draw_login_marquee;
+use crate::ui::icons::Icon;
 use crate::ui::widgets::*;
-use crate::updater::{UpdateKind, RUSTBLOX_RELEASES_URL};
+use crate::updater::{releases_url, UpdateKind, RELEASES_REPO};
+
+const SETTINGS_PARTS: [&str; 12] = [
+    "Everything", "Accounts", "Updates", "Look", "Roblox", "Layout", "Overlay", "Servers", "Discord", "Tray", "FastFlags", "Advanced",
+];
 
 #[derive(Clone, Copy)]
 struct ThemePack {
@@ -49,17 +54,17 @@ const THEME_PACKS: [ThemePack; 6] = [
         preview_accent: [0, 148, 255],
     },
     ThemePack {
-        name: "Dark",
+        name: "Waves",
         dark: true,
         bg_mode: BgMode::ThemeDefault,
-        bg_color: [17, 19, 24],
+        bg_color: [22, 30, 46],
         text_mode: TextColorMode::Auto,
         borders: None,
         profile: None,
         friends: None,
         games: None,
         text_border: None,
-        preview_accent: [0, 176, 111],
+        preview_accent: [10, 132, 255],
     },
     ThemePack {
         name: "Mint",
@@ -115,21 +120,35 @@ const THEME_PACKS: [ThemePack; 6] = [
     },
 ];
 
-impl RustBlox {
+impl DxmApp {
     pub fn page_settings(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
-        ui.add_space(12.0);
-        ui.label(RichText::new("Settings").size(26.0).strong());
-        ui.add_space(12.0);
-
+        let width = ui.available_width().min(780.0);
+        let side = (ui.available_width() - width) * 0.5;
+        ui.horizontal_top(|ui| {
+        ui.add_space(side);
         ui.vertical(|ui| {
-            ui.set_max_width(740.0);
+            ui.set_width(width);
+            page_title(ui, "Settings");
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for (i, name) in SETTINGS_PARTS.into_iter().enumerate() {
+                    if chip(ui, name, self.settings_part == i).clicked() {
+                        self.settings_part = i;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            let part = self.settings_part;
+            let show = |i: usize| part == 0 || part == i;
 
             // Accounts card
+            if show(1) {
             card_frame(ui, 18).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Accounts").size(17.0).strong());
+                    ui.label(RichText::new("Accounts").font(crate::theme::bold(17.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("+ Add account").clicked() {
                             acts.push(Action::AddAccount);
@@ -160,7 +179,7 @@ impl RustBlox {
                                 p.surface_bg
                             })
                             .stroke(egui::Stroke::new(1.0, p.border))
-                            .corner_radius(8)
+                            .corner_radius(14)
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -175,7 +194,7 @@ impl RustBlox {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new(&acc.display).size(13.0).strong());
+                                            ui.label(RichText::new(&acc.display).font(crate::theme::bold(13.0)));
                                             if acc.verified {
                                                 verified_badge_tip(ui, 12.5, "Verified Account");
                                             }
@@ -183,7 +202,7 @@ impl RustBlox {
                                                 ui.label(RichText::new("• Active").size(11.5).color(GREEN));
                                             }
                                         });
-                                        small_text(ui, format!("@{}", acc.name));
+                                        hint(ui, format!("@{}", acc.name));
                                     });
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -208,23 +227,25 @@ impl RustBlox {
                     }
                 }
             });
-
             ui.add_space(12.0);
+            }
 
-            // RustBlox Self-Updater card
-            self.settings_updates_card(ui, acts);
-
-            ui.add_space(12.0);
+            if RELEASES_REPO.is_some() && show(2) {
+                self.settings_updates_card(ui, acts);
+                ui.add_space(12.0);
+            }
 
             // Theme & Background card
-            self.settings_theme_card(ui);
-
-            ui.add_space(12.0);
+            if show(3) {
+                self.settings_theme_card(ui);
+                ui.add_space(12.0);
+            }
 
             // Roblox Client & Performance card
+            if show(4) {
             card_frame(ui, 18).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Roblox Client & Performance").size(17.0).strong());
+                ui.label(RichText::new("Roblox Client & Performance").font(crate::theme::bold(17.0)));
                 ui.add_space(8.0);
                 let prev_fps = self.settings.target_fps;
                 let fps_label = |fps: Option<u32>| match fps {
@@ -251,7 +272,7 @@ impl RustBlox {
                     };
                 }
                 ui.add_space(4.0);
-                small_text(
+                hint(
                     ui,
                     "Writes DFIntTaskSchedulerTargetFps to ClientSettings\\ClientAppSettings.json (applied on launch)."
                         .to_string(),
@@ -261,7 +282,7 @@ impl RustBlox {
                 ui.separator();
                 ui.add_space(10.0);
 
-                // RustBlox app RAM allocation & CPU limiter controls (also adjustable from left performance dock)
+                // The same limits as the performance panel in the top bar
                 let p = pal(ui);
                 let accent = accent_color(ui);
                 let accent_fg = if is_dark_color([accent.r(), accent.g(), accent.b()]) {
@@ -273,7 +294,7 @@ impl RustBlox {
                 let mut trim_now = false;
 
                 ui.horizontal(|ui| {
-                    ui.label("RustBlox RAM limit:");
+                    ui.label("DXMproject RAM limit:");
                     let cur_txt = self
                         .settings
                         .ram_limit_mb
@@ -300,12 +321,11 @@ impl RustBlox {
                         let sel = self.settings.ram_limit_mb == opt;
                         let btn = egui::Button::new(
                             RichText::new(lbl)
-                                .size(12.0)
-                                .strong()
+                                .font(crate::theme::bold(12.0))
                                 .color(if sel { accent_fg } else { p.text }),
                         )
                         .fill(if sel { accent } else { p.surface_bg })
-                        .corner_radius(7);
+                        .corner_radius(14);
                         if ui.add(btn).clicked() && !sel {
                             self.settings.ram_limit_mb = opt;
                             limits_changed = true;
@@ -316,7 +336,7 @@ impl RustBlox {
                         .add(
                             egui::Slider::new(&mut mb_val, 128.0..=2048.0)
                                 .step_by(32.0)
-                                .suffix(" MB"),
+                                .suffix(" MB").fixed_decimals(0),
                         )
                         .changed()
                     {
@@ -330,7 +350,7 @@ impl RustBlox {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label("RustBlox CPU limit:");
+                    ui.label("DXMproject CPU limit:");
                     let cur_txt = self
                         .settings
                         .cpu_limit_pct
@@ -349,12 +369,11 @@ impl RustBlox {
                         let sel = self.settings.cpu_limit_pct == opt;
                         let btn = egui::Button::new(
                             RichText::new(lbl)
-                                .size(12.0)
-                                .strong()
+                                .font(crate::theme::bold(12.0))
                                 .color(if sel { accent_fg } else { p.text }),
                         )
                         .fill(if sel { accent } else { p.surface_bg })
-                        .corner_radius(7);
+                        .corner_radius(14);
                         if ui.add(btn).clicked() && !sel {
                             self.settings.cpu_limit_pct = opt;
                             limits_changed = true;
@@ -365,7 +384,7 @@ impl RustBlox {
                         .add(
                             egui::Slider::new(&mut cpu_val, 15.0..=100.0)
                                 .step_by(5.0)
-                                .suffix("%"),
+                                .suffix("%").fixed_decimals(0),
                         )
                         .changed()
                     {
@@ -374,9 +393,9 @@ impl RustBlox {
                         limits_changed = true;
                     }
                 });
-                small_text(
+                hint(
                     ui,
-                    "Caps only RustBlox itself (also quick-tweakable from the bottom-left performance dock); Roblox games stay uncapped."
+                    "Caps only DXMproject itself (also behind the chip button in the top bar); Roblox games stay uncapped."
                         .to_string(),
                 );
                 if limits_changed {
@@ -388,7 +407,7 @@ impl RustBlox {
 
                 ui.add_space(10.0);
                 let prev_auto_close = self.settings.auto_close_roblox;
-                ui.checkbox(
+                toggle(ui, 
                     &mut self.settings.auto_close_roblox,
                     "Auto-close Roblox app after leaving a game (also closes Roblox tray)",
                 );
@@ -403,9 +422,9 @@ impl RustBlox {
                         self.status = "Auto-close Roblox app disabled.".to_string();
                     }
                 }
-                small_text(
+                hint(
                     ui,
-                    "Closes the Roblox desktop/tray app after leaving a game. Active only while rustblox is running - closing rustblox stops it completely so the official Roblox app runs normally."
+                    "Closes the Roblox desktop/tray app after leaving a game. Active only while DXMproject is running - closing DXMproject stops it completely so the official Roblox app runs normally."
                         .to_string(),
                 );
 
@@ -417,7 +436,7 @@ impl RustBlox {
                         .and_then(|n| n.to_str())
                         .unwrap_or("Unknown");
                     ui.label(format!("Detected Roblox version: {ver}"));
-                    small_text(ui, path.display().to_string());
+                    hint(ui, path.display().to_string());
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Open Roblox folder").clicked() {
@@ -458,28 +477,87 @@ impl RustBlox {
                     }
                 }
             });
-
             ui.add_space(12.0);
+            }
 
-            // Discord Rich Presence card
-            self.settings_discord_card(ui);
-
-            ui.add_space(12.0);
-
-            // System Tray & Startup card
-            self.settings_tray_startup_card(ui);
-
-            ui.add_space(12.0);
-
-            // Built-in FastFlags card
-            self.settings_fastflags_card(ui);
-
-            ui.add_space(12.0);
-
-            // Advanced collapsible section (Roblox Links + Data & Cache)
-            self.settings_advanced_card(ui);
+            if show(5) {
+                self.settings_layout_card(ui, acts);
+                ui.add_space(12.0);
+            }
+            if show(6) {
+                self.settings_overlay_card(ui);
+                ui.add_space(12.0);
+            }
+            if show(7) {
+                self.settings_servers_card(ui);
+                ui.add_space(12.0);
+            }
+            if show(8) {
+                self.settings_discord_card(ui);
+                ui.add_space(12.0);
+            }
+            if show(9) {
+                self.settings_tray_startup_card(ui);
+                ui.add_space(12.0);
+            }
+            if show(10) {
+                self.settings_fastflags_card(ui);
+                ui.add_space(12.0);
+            }
+            // Roblox links, data and cache
+            if show(11) {
+                self.settings_advanced_card(ui);
+            }
         });
-        ui.add_space(20.0);
+        });
+    }
+
+    fn settings_overlay_card(&mut self, ui: &mut egui::Ui) {
+        let before = self.settings.overlay.clone();
+        let o = &mut self.settings.overlay;
+        let mut show = false;
+
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("In-game overlay").font(crate::theme::bold(17.0)));
+            ui.add_space(8.0);
+            toggle(ui, &mut o.on, "Show live numbers on top of Roblox");
+            ui.add_space(6.0);
+            ui.add_enabled_ui(o.on, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let stats = [("FPS", &mut o.fps), ("CPU", &mut o.cpu), ("GPU", &mut o.gpu), ("RAM", &mut o.ram), ("PING", &mut o.ping)];
+                    for (name, on) in stats {
+                        let (icon, fill) = if *on { (Some(Icon::Check), Fill::Primary) } else { (None, Fill::Glass) };
+                        if pill_sized(ui, icon, name, fill, 34.0, 84.0).clicked() {
+                            *on = !*on;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(i) = segmented(ui, &Spot::ALL.map(|s| s.2), o.spot.index()) {
+                        o.spot = Spot::ALL[i].0;
+                    }
+                    show = pill(ui, None, "Preview", Fill::Glass, 38.0).clicked();
+                });
+            });
+            ui.add_space(8.0);
+            hint(
+                ui,
+                format!(
+                    "Appears only while Roblox is in front, and DXMproject has to be running (the tray is enough). \
+                     {HOTKEY} hides it during a game. The numbers come from Windows; nothing is added to Roblox."
+                ),
+            );
+        });
+
+        let changed = self.settings.overlay != before;
+        if changed {
+            save_settings(&self.settings);
+        }
+        if changed || show {
+            self.overlay.apply(&self.settings.overlay, true);
+        }
     }
 
     fn settings_discord_card(&mut self, ui: &mut egui::Ui) {
@@ -490,7 +568,7 @@ impl RustBlox {
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Discord Rich Presence").size(17.0).strong());
+                ui.label(RichText::new("Discord Rich Presence").font(crate::theme::bold(17.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (badge_txt, badge_col) = if !self.settings.discord_rpc_enabled {
                         ("Disabled", p.muted)
@@ -502,17 +580,16 @@ impl RustBlox {
                     egui::Frame::new()
                         .fill(p.surface_bg)
                         .stroke(egui::Stroke::new(1.0, badge_col.gamma_multiply(0.55)))
-                        .corner_radius(6)
+                        .corner_radius(14)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(badge_txt).size(11.5).strong().color(badge_col));
+                            ui.label(RichText::new(badge_txt).font(crate::theme::bold(11.5)).color(badge_col));
                         });
                 });
             });
             ui.add_space(8.0);
 
-            if ui
-                .checkbox(
+            if toggle(ui, 
                     &mut self.settings.discord_rpc_enabled,
                     "Show active Roblox game and launcher status on Discord",
                 )
@@ -523,10 +600,9 @@ impl RustBlox {
 
             if self.settings.discord_rpc_enabled {
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(
+                if toggle(ui, 
                         &mut self.settings.discord_rpc_show_idle,
-                        "Show \"Browsing RustBlox\" while in the launcher",
+                        "Show \"Browsing DXMproject\" while in the launcher",
                     )
                     .changed()
                 {
@@ -557,18 +633,18 @@ impl RustBlox {
                     }
                 });
                 ui.add_space(4.0);
-                small_text(
+                hint(
                     ui,
                     "Shows the active game name, creator, icon, elapsed timer, and \"Open on Roblox\" button. Leave Application ID blank for default Roblox RPC, or use your own ID from discord.com/developers/applications."
                         .to_string(),
                 );
                 if !rpc_status.status_text.is_empty() {
                     ui.add_space(4.0);
-                    small_text(ui, format!("Status: {}", rpc_status.status_text));
+                    hint(ui, format!("Status: {}", rpc_status.status_text));
                 }
             } else {
                 ui.add_space(4.0);
-                small_text(
+                hint(
                     ui,
                     "Discord Rich Presence is off. Enable it to broadcast what Roblox game you're playing."
                         .to_string(),
@@ -590,7 +666,7 @@ impl RustBlox {
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("System Tray & Startup").size(17.0).strong());
+                ui.label(RichText::new("System Tray & Startup").font(crate::theme::bold(17.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (badge_txt, badge_col) =
                         match (self.settings.tray_enabled, self.settings.start_with_windows) {
@@ -602,20 +678,19 @@ impl RustBlox {
                     egui::Frame::new()
                         .fill(p.surface_bg)
                         .stroke(egui::Stroke::new(1.0, badge_col.gamma_multiply(0.55)))
-                        .corner_radius(6)
+                        .corner_radius(14)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(badge_txt).size(11.5).strong().color(badge_col));
+                            ui.label(RichText::new(badge_txt).font(crate::theme::bold(11.5)).color(badge_col));
                         });
                 });
             });
             ui.add_space(8.0);
 
             let prev_tray = self.settings.tray_enabled;
-            if ui
-                .checkbox(
+            if toggle(ui, 
                     &mut self.settings.tray_enabled,
-                    "Keep RustBlox icon in the Windows system tray",
+                    "Keep DXMproject icon in the Windows system tray",
                 )
                 .changed()
             {
@@ -629,8 +704,7 @@ impl RustBlox {
 
             ui.indent("tray_sub_options", |ui| {
                 ui.add_enabled_ui(self.settings.tray_enabled, |ui| {
-                    if ui
-                        .checkbox(
+                    if toggle(ui, 
                             &mut self.settings.tray_minimize_on_close,
                             "Minimize to system tray when clicking Close (X)",
                         )
@@ -645,7 +719,7 @@ impl RustBlox {
                             self.tray_minimize_balloon_shown = true;
                             self.hide_to_tray(&ui.ctx().clone(), show_tip);
                         }
-                        if ui.button(RichText::new("Quit RustBlox").color(RED)).clicked() {
+                        if ui.button(RichText::new("Quit DXMproject").color(RED)).clicked() {
                             self.quit_app();
                         }
                     });
@@ -658,10 +732,9 @@ impl RustBlox {
             ui.add_space(10.0);
 
             let mut startup_enabled = self.settings.start_with_windows;
-            if ui
-                .checkbox(
+            if toggle(ui, 
                     &mut startup_enabled,
-                    "Start RustBlox automatically with Windows",
+                    "Start DXMproject automatically with Windows",
                 )
                 .changed()
             {
@@ -684,8 +757,7 @@ impl RustBlox {
 
             ui.indent("startup_sub_options", |ui| {
                 ui.add_enabled_ui(self.settings.start_with_windows, |ui| {
-                    if ui
-                        .checkbox(
+                    if toggle(ui, 
                             &mut self.settings.start_minimized_to_tray,
                             "Start minimized to system tray on boot (--tray)",
                         )
@@ -705,9 +777,9 @@ impl RustBlox {
             });
 
             ui.add_space(4.0);
-            small_text(
+            hint(
                 ui,
-                "Right-click the tray icon to open RustBlox, toggle Discord RPC, check updates, or quit.".to_string(),
+                "Right-click the tray icon to open DXMproject, toggle Discord RPC, check updates, or quit.".to_string(),
             );
             if let Some(err) = &self.startup_err {
                 ui.add_space(4.0);
@@ -730,7 +802,7 @@ impl RustBlox {
             let mut removed_keys: Vec<String> = Vec::new();
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("FastFlags").size(17.0).strong());
+                ui.label(RichText::new("FastFlags").font(crate::theme::bold(17.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reset").clicked() {
                         for k in self.fastflags.custom_flags.keys() {
@@ -788,11 +860,11 @@ impl RustBlox {
                 self.fastflags.disable_grass,
                 self.fastflags.disable_telemetry,
             );
-            ui.checkbox(&mut self.fastflags.disable_shadows, "Disable player & world shadows");
-            ui.checkbox(&mut self.fastflags.low_quality_textures, "Low texture quality");
-            ui.checkbox(&mut self.fastflags.disable_post_fx, "Disable post-processing (bloom/blur)");
-            ui.checkbox(&mut self.fastflags.disable_grass, "Disable 3D grass");
-            ui.checkbox(&mut self.fastflags.disable_telemetry, "Disable telemetry");
+            toggle(ui, &mut self.fastflags.disable_shadows, "Disable player & world shadows");
+            toggle(ui, &mut self.fastflags.low_quality_textures, "Low texture quality");
+            toggle(ui, &mut self.fastflags.disable_post_fx, "Disable post-processing (bloom/blur)");
+            toggle(ui, &mut self.fastflags.disable_grass, "Disable 3D grass");
+            toggle(ui, &mut self.fastflags.disable_telemetry, "Disable telemetry");
             if prev
                 != (
                     self.fastflags.disable_shadows,
@@ -810,7 +882,7 @@ impl RustBlox {
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Custom Flags").size(14.0).strong());
+                ui.label(RichText::new("Custom Flags").font(crate::theme::bold(14.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(if self.ff_json_open { "Hide JSON" } else { "JSON" })
@@ -973,7 +1045,7 @@ impl RustBlox {
                 || self.settings.text_border_color.is_some();
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Theme").size(17.0).strong());
+                ui.label(RichText::new("Theme").font(crate::theme::bold(17.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if has_custom && ui.button("Reset to Default").clicked() {
                         self.settings.bg_mode = BgMode::ThemeDefault;
@@ -1021,7 +1093,7 @@ impl RustBlox {
                             if is_active { 1.5 } else { 1.0 },
                             if is_active { accent } else { p.border },
                         ))
-                        .corner_radius(8)
+                        .corner_radius(14)
                         .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1030,7 +1102,7 @@ impl RustBlox {
                                     Sense::hover(),
                                 );
                                 ui.painter().circle_filled(dr.center(), 4.5, dot);
-                                ui.label(RichText::new(pack.name).size(12.5).strong());
+                                ui.label(RichText::new(pack.name).font(crate::theme::bold(12.5)));
                             });
                         })
                         .response
@@ -1052,44 +1124,6 @@ impl RustBlox {
                         changed = true;
                     }
                 }
-
-                // Toggleable Liquid Glass UI chip (works on top of any style/background)
-                let glass_active = self.settings.glass_edition;
-                let glass_label = if glass_active {
-                    "Liquid Glass: ON"
-                } else {
-                    "Liquid Glass: OFF"
-                };
-                let glass_resp = egui::Frame::new()
-                    .fill(if glass_active { p.selected_bg } else { p.surface_bg })
-                    .stroke(egui::Stroke::new(
-                        if glass_active { 1.5 } else { 1.0 },
-                        if glass_active { accent } else { p.border },
-                    ))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (dr, _) = ui.allocate_exact_size(
-                                egui::vec2(10.0, 10.0),
-                                Sense::hover(),
-                            );
-                            let ring_col = if glass_active { accent } else { p.muted };
-                            ui.painter().circle_stroke(
-                                dr.center(),
-                                4.2,
-                                egui::Stroke::new(1.5, ring_col),
-                            );
-                            ui.label(RichText::new(glass_label).size(12.5).strong());
-                        });
-                    })
-                    .response
-                    .interact(Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if glass_resp.clicked() {
-                    self.settings.glass_edition = !self.settings.glass_edition;
-                    changed = true;
-                }
             });
 
             ui.add_space(10.0);
@@ -1103,12 +1137,11 @@ impl RustBlox {
                     let selected = active_dark == dark_opt;
                     let btn = egui::Button::new(
                         RichText::new(label)
-                            .size(12.5)
-                            .strong()
+                            .font(crate::theme::bold(12.5))
                             .color(if selected { accent_fg } else { p.text }),
                     )
                     .fill(if selected { accent } else { p.surface_bg })
-                    .corner_radius(7);
+                    .corner_radius(14);
                     if ui.add(btn).clicked() && !selected {
                         self.settings.dark = dark_opt;
                         self.settings.text_mode = TextColorMode::Auto;
@@ -1119,19 +1152,18 @@ impl RustBlox {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Background:").color(p.muted));
                 for (mode_opt, label) in [
-                    (BgMode::ThemeDefault, "Default"),
+                    (BgMode::ThemeDefault, "Waves"),
                     (BgMode::SolidColor, "Solid Color"),
                     (BgMode::Wallpaper, "Wallpaper"),
                 ] {
                     let selected = self.settings.bg_mode == mode_opt;
                     let btn = egui::Button::new(
                         RichText::new(label)
-                            .size(12.5)
-                            .strong()
+                            .font(crate::theme::bold(12.5))
                             .color(if selected { accent_fg } else { p.text }),
                     )
                     .fill(if selected { accent } else { p.surface_bg })
-                    .corner_radius(7);
+                    .corner_radius(14);
                     if ui.add(btn).clicked() && !selected {
                         self.settings.bg_mode = mode_opt;
                         self.settings.text_mode = TextColorMode::Auto;
@@ -1183,7 +1215,7 @@ impl RustBlox {
                     ui.add_space(8.0);
                     ui.label("Dim:");
                     let mut pct = (self.settings.bg_overlay * 100.0).round();
-                    if ui.add(egui::Slider::new(&mut pct, 0.0..=85.0).suffix("%")).changed() {
+                    if ui.add(egui::Slider::new(&mut pct, 0.0..=85.0).suffix("%").fixed_decimals(0)).changed() {
                         self.settings.bg_overlay = (pct / 100.0).clamp(0.0, 0.85);
                         changed = true;
                     }
@@ -1193,25 +1225,17 @@ impl RustBlox {
                 }
             }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(
-                        &mut self.settings.glass_edition,
-                        RichText::new("Glass Liquid Edition (translucent frosted UI cards & liquid sheen)")
-                            .strong(),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
+            // The wave and picture backgrounds are glass already; this is for the flat ones.
+            if !p.liquid || self.settings.glass_edition {
+                ui.add_space(6.0);
+                changed |= toggle(ui, &mut self.settings.glass_edition, "Frosted cards").changed();
+            }
             if self.settings.glass_edition {
                 ui.add_space(6.0);
                 egui::Frame::new()
                     .fill(p.surface_bg)
                     .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(10)
+                    .corner_radius(14)
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1221,7 +1245,7 @@ impl RustBlox {
                                 ui.label("Glass frost:");
                                 let mut pct = (self.settings.glass_opacity * 100.0).round();
                                 if ui
-                                    .add(egui::Slider::new(&mut pct, 20.0..=92.0).suffix("%"))
+                                    .add(egui::Slider::new(&mut pct, 20.0..=92.0).suffix("%").fixed_decimals(0))
                                     .changed()
                                 {
                                     self.settings.glass_opacity = (pct / 100.0).clamp(0.20, 0.92);
@@ -1232,27 +1256,11 @@ impl RustBlox {
                                 ui.label("Liquid sheen:");
                                 let mut sheen_pct = (self.settings.glass_highlight * 100.0).round();
                                 if ui
-                                    .add(egui::Slider::new(&mut sheen_pct, 0.0..=100.0).suffix("%"))
+                                    .add(egui::Slider::new(&mut sheen_pct, 0.0..=100.0).suffix("%").fixed_decimals(0))
                                     .changed()
                                 {
                                     self.settings.glass_highlight =
                                         (sheen_pct / 100.0).clamp(0.0, 1.0);
-                                    changed = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Card roundness:");
-                                let mut r_val = self.settings.corner_roundness as f32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut r_val, 6.0..=22.0)
-                                            .step_by(1.0)
-                                            .suffix(" px"),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.corner_roundness =
-                                        (r_val.round() as u8).clamp(6, 22);
                                     changed = true;
                                 }
                             });
@@ -1264,12 +1272,15 @@ impl RustBlox {
             ui.separator();
             ui.add_space(8.0);
 
-            // 3. Clean tabbed Preview (Home | Profile | Login)
-            self.settings_theme_showcase(ui, p, accent);
-
-            ui.add_space(10.0);
-
-            // 4. Optional Borders drawer (closed by default so it stays simple!)
+            ui.horizontal(|ui| {
+                ui.label("Card roundness:");
+                let mut r = f32::from(self.settings.corner_roundness);
+                if ui.add(egui::Slider::new(&mut r, 6.0..=28.0).step_by(1.0).suffix(" px").fixed_decimals(0)).changed() {
+                    self.settings.corner_roundness = r.round() as u8;
+                    changed = true;
+                }
+            });
+            ui.add_space(4.0);
             if self.settings_border_colors_section(ui, p) {
                 changed = true;
             }
@@ -1331,7 +1342,7 @@ impl RustBlox {
                     }
                     changed = true;
                 }
-                if cur.is_some() && ui.small_button("Reset").clicked() {
+                if cur.is_some() && crate::ui::widgets::pill(ui, None, "Reset", crate::ui::widgets::Fill::Glass, 28.0).clicked() {
                     match slot_id {
                         0 => self.settings.borders_color = None,
                         1 => self.settings.profile_color = None,
@@ -1358,15 +1369,12 @@ impl RustBlox {
                     } else {
                         0.0
                     };
-                    let chevron = egui::Image::new(egui::include_image!(
-                        "../../assets/icon_arrow_right.png"
-                    ))
-                    .fit_to_exact_size(egui::vec2(12.0, 12.0))
+                    let chevron = crate::ui::icons::icon_image(ui, crate::ui::icons::Icon::Forward, 16.2)
                     .rotate(angle, egui::Vec2::splat(0.5))
                     .tint(p.muted);
                     let arrow_resp = ui.add(chevron.sense(Sense::click()));
                     let title_resp = ui.add(
-                        egui::Label::new(RichText::new("Advanced").size(17.0).strong())
+                        egui::Label::new(RichText::new("Advanced").font(crate::theme::bold(17.0)))
                             .sense(Sense::click()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1399,10 +1407,10 @@ impl RustBlox {
                 ui.add_space(10.0);
 
                 // Roblox Links subsection
-                ui.label(RichText::new("Roblox Links").size(15.0).strong());
+                ui.label(RichText::new("Roblox Links").font(crate::theme::bold(15.0)));
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Make rustblox open when you click Play on roblox.com.")
+                    RichText::new("Make DXMproject open when you click Play on roblox.com.")
                         .color(p.muted),
                 );
                 ui.add_space(4.0);
@@ -1412,7 +1420,7 @@ impl RustBlox {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Use rustblox for Roblox links").clicked() {
+                    if ui.button("Use DXMproject for Roblox links").clicked() {
                         self.status = register().unwrap_or_else(|e| format!("Error: {e}"));
                         self.handler = handler_status();
                     }
@@ -1427,7 +1435,7 @@ impl RustBlox {
                 ui.add_space(10.0);
 
                 // Data & Cache subsection
-                ui.label(RichText::new("Data & Cache").size(15.0).strong());
+                ui.label(RichText::new("Data & Cache").font(crate::theme::bold(15.0)));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Refresh games").clicked() {
@@ -1444,519 +1452,9 @@ impl RustBlox {
                     }
                 });
                 ui.add_space(6.0);
-                small_text(ui, format!("Saved in {}", data_dir().display()));
+                hint(ui, format!("Saved in {}", data_dir().display()));
             }
         });
-    }
-
-    fn settings_theme_showcase(&self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
-        let tab_id = egui::Id::NULL.with("settings_preview_tab");
-        let mut tab: u8 = ui.ctx().data(|d| d.get_temp(tab_id)).unwrap_or(0);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Preview:").color(p.muted));
-            for (idx, label) in [(0u8, "Home"), (1, "Profile"), (2, "Login")] {
-                if ui.selectable_label(tab == idx, label).clicked() {
-                    tab = idx;
-                    ui.ctx().data_mut(|d| d.insert_temp(tab_id, tab));
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        let card_w = ui.available_width().min(360.0);
-        let preview_h = 136.0_f32;
-        let dark = effective_dark_mode(&self.settings);
-        let t = ui.input(|i| i.time as f32);
-        if tab == 2 {
-            ui.ctx().request_repaint();
-        }
-
-        let paint_base = |ui: &mut egui::Ui, rect: egui::Rect| {
-            let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(10), p.bg);
-            if self.settings.bg_mode == BgMode::SolidColor {
-                let [r, g, b] = self.settings.bg_color;
-                painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(r, g, b));
-            } else if self.settings.bg_mode == BgMode::Wallpaper {
-                let base = Palette::of(dark).bg;
-                painter.rect_filled(rect, CornerRadius::same(10), base);
-                if let Some((_, tex)) = &self.wallpaper_tex {
-                    let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                    clipped.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    egui::Image::new(tex)
-                        .corner_radius(CornerRadius::same(10))
-                        .paint_at(&clipped, rect);
-                    let overlay_col = if dark {
-                        Color32::from_black_alpha((self.settings.bg_overlay * 255.0).round() as u8)
-                    } else {
-                        Color32::from_white_alpha((self.settings.bg_overlay * 255.0).round() as u8)
-                    };
-                    clipped
-                        .painter()
-                        .rect_filled(rect, CornerRadius::same(10), overlay_col);
-                }
-            }
-        };
-
-        let draw_home = |ui: &mut egui::Ui, w: f32| {
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(w, preview_h),
-                    egui::Sense::hover(),
-                );
-                paint_base(ui, rect);
-                let painter = ui.painter_at(rect);
-
-                // Top bar
-                let top_h = 20.0;
-                let top_rect = egui::Rect::from_min_max(
-                    rect.min,
-                    egui::pos2(rect.right(), rect.top() + top_h),
-                );
-                painter.rect_filled(top_rect, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, p.card_bg);
-                painter.line_segment(
-                    [top_rect.left_bottom(), top_rect.right_bottom()],
-                    egui::Stroke::new(1.0, p.border),
-                );
-                // Search pill (text_border)
-                let search_rect = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 48.0, rect.top() + 4.5),
-                    egui::vec2((w - 86.0).max(36.0), 11.0),
-                );
-                painter.rect_filled(search_rect, CornerRadius::same(5), p.surface_bg);
-                painter.rect_stroke(
-                    search_rect,
-                    CornerRadius::same(5),
-                    egui::Stroke::new(1.0, p.text_border),
-                    egui::StrokeKind::Inside,
-                );
-                painter.circle_filled(
-                    egui::pos2(rect.right() - 12.0, top_rect.center().y),
-                    5.0,
-                    accent,
-                );
-
-                // Left sidebar
-                let side_w = 38.0;
-                let side_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), top_rect.bottom()),
-                    egui::pos2(rect.left() + side_w, rect.bottom()),
-                );
-                painter.rect_filled(side_rect, CornerRadius { nw: 0, ne: 0, sw: 10, se: 0 }, p.card_bg);
-                painter.line_segment(
-                    [side_rect.right_top(), side_rect.right_bottom()],
-                    egui::Stroke::new(1.0, p.border),
-                );
-                for idx in 0..4 {
-                    let y = side_rect.top() + 8.0 + idx as f32 * 15.0;
-                    let pill = egui::Rect::from_min_size(
-                        egui::pos2(side_rect.left() + 5.0, y),
-                        egui::vec2(side_w - 5.0, 10.0),
-                    );
-                    if idx == 0 {
-                        painter.rect_filled(
-                            pill,
-                            CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 },
-                            accent.gamma_multiply(0.26),
-                        );
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(pill.right() - 2.5, pill.top()),
-                                egui::vec2(2.5, pill.height()),
-                            ),
-                            CornerRadius::ZERO,
-                            accent,
-                        );
-                    } else {
-                        painter.rect_filled(
-                            pill.shrink2(egui::vec2(2.0, 2.0)),
-                            CornerRadius::same(3),
-                            p.muted.gamma_multiply(0.28),
-                        );
-                    }
-                }
-
-                // Body: Friends row + Game cards
-                let bx = side_rect.right() + 10.0;
-                let by = top_rect.bottom() + 8.0;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(36.0, 5.0)),
-                    CornerRadius::same(2),
-                    p.text.gamma_multiply(0.85),
-                );
-                for f in 0..3 {
-                    let fc = egui::Rect::from_min_size(
-                        egui::pos2(bx + f as f32 * 30.0, by + 9.0),
-                        egui::vec2(24.0, 26.0),
-                    );
-                    if fc.right() < rect.right() - 6.0 {
-                        painter.rect_filled(fc, CornerRadius::same(5), p.friends_card_bg);
-                        painter.rect_stroke(
-                            fc,
-                            CornerRadius::same(5),
-                            egui::Stroke::new(1.1, p.friends_border),
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.circle_filled(
-                            egui::pos2(fc.center().x, fc.top() + 10.0),
-                            5.5,
-                            p.muted.gamma_multiply(0.45),
-                        );
-                        painter.circle_filled(
-                            egui::pos2(fc.right() - 5.0, fc.top() + 5.0),
-                            2.5,
-                            GREEN,
-                        );
-                    }
-                }
-
-                let gy = by + 43.0;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(bx, gy), egui::vec2(44.0, 5.0)),
-                    CornerRadius::same(2),
-                    p.text.gamma_multiply(0.85),
-                );
-                let gcard_w = ((rect.right() - 10.0 - bx - 8.0) / 2.0).max(40.0);
-                for g in 0..2 {
-                    let gc = egui::Rect::from_min_size(
-                        egui::pos2(bx + g as f32 * (gcard_w + 8.0), gy + 9.0),
-                        egui::vec2(gcard_w, 46.0),
-                    );
-                    painter.rect_filled(gc, CornerRadius::same(6), p.card_bg);
-                    painter.rect_stroke(
-                        gc,
-                        CornerRadius::same(6),
-                        egui::Stroke::new(1.1, p.games_border),
-                        egui::StrokeKind::Inside,
-                    );
-                    let thumb = egui::Rect::from_min_max(
-                        gc.min,
-                        egui::pos2(gc.right(), gc.top() + 26.0),
-                    );
-                    let tcol = if g == 0 { BLUE } else { accent };
-                    painter.rect_filled(
-                        thumb,
-                        CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 },
-                        tcol.gamma_multiply(0.55),
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(gc.left() + 5.0, thumb.bottom() + 5.0),
-                            egui::vec2((gcard_w - 14.0).max(16.0), 4.0),
-                        ),
-                        CornerRadius::same(2),
-                        p.text.gamma_multiply(0.85),
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(gc.left() + 5.0, thumb.bottom() + 12.0),
-                            egui::vec2((gcard_w * 0.55).max(12.0), 3.0),
-                        ),
-                        CornerRadius::same(2),
-                        p.muted.gamma_multiply(0.7),
-                    );
-                }
-
-                // Outer border
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(10),
-                    egui::Stroke::new(1.2, p.border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Home").size(12.0).strong().color(p.muted));
-                });
-            });
-        };
-
-        let draw_profile = |ui: &mut egui::Ui, w: f32| {
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(w, preview_h),
-                    egui::Sense::hover(),
-                );
-                paint_base(ui, rect);
-                let painter = ui.painter_at(rect);
-
-                // Top bar
-                let top_h = 20.0;
-                let top_rect = egui::Rect::from_min_max(
-                    rect.min,
-                    egui::pos2(rect.right(), rect.top() + top_h),
-                );
-                painter.rect_filled(top_rect, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, p.card_bg);
-                painter.line_segment(
-                    [top_rect.left_bottom(), top_rect.right_bottom()],
-                    egui::Stroke::new(1.0, p.border),
-                );
-
-                // Left sidebar
-                let side_w = 38.0;
-                let side_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), top_rect.bottom()),
-                    egui::pos2(rect.left() + side_w, rect.bottom()),
-                );
-                painter.rect_filled(side_rect, CornerRadius { nw: 0, ne: 0, sw: 10, se: 0 }, p.card_bg);
-                painter.line_segment(
-                    [side_rect.right_top(), side_rect.right_bottom()],
-                    egui::Stroke::new(1.0, p.border),
-                );
-                for idx in 0..4 {
-                    let y = side_rect.top() + 8.0 + idx as f32 * 15.0;
-                    let pill = egui::Rect::from_min_size(
-                        egui::pos2(side_rect.left() + 5.0, y),
-                        egui::vec2(side_w - 5.0, 10.0),
-                    );
-                    if idx == 2 {
-                        painter.rect_filled(
-                            pill,
-                            CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 },
-                            accent.gamma_multiply(0.26),
-                        );
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(pill.right() - 2.5, pill.top()),
-                                egui::vec2(2.5, pill.height()),
-                            ),
-                            CornerRadius::ZERO,
-                            accent,
-                        );
-                    } else {
-                        painter.rect_filled(
-                            pill.shrink2(egui::vec2(2.0, 2.0)),
-                            CornerRadius::same(3),
-                            p.muted.gamma_multiply(0.28),
-                        );
-                    }
-                }
-
-                // Profile Header Card (profile_card_bg + profile_border)
-                let bx = side_rect.right() + 10.0;
-                let bw = (rect.right() - 10.0 - bx).max(60.0);
-                let prof_card = egui::Rect::from_min_size(
-                    egui::pos2(bx, top_rect.bottom() + 8.0),
-                    egui::vec2(bw, 44.0),
-                );
-                painter.rect_filled(prof_card, CornerRadius::same(7), p.profile_card_bg);
-                painter.rect_stroke(
-                    prof_card,
-                    CornerRadius::same(7),
-                    egui::Stroke::new(1.1, p.profile_border),
-                    egui::StrokeKind::Inside,
-                );
-                // Round avatar inside profile
-                let av_center = egui::pos2(prof_card.left() + 20.0, prof_card.center().y);
-                painter.circle_filled(av_center, 13.0, p.surface_bg);
-                painter.circle_stroke(av_center, 13.0, egui::Stroke::new(1.2, p.profile_border));
-                painter.circle_filled(av_center, 5.5, p.muted.gamma_multiply(0.55));
-                // Name + @handle + verified dot
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(prof_card.left() + 40.0, prof_card.top() + 12.0),
-                        egui::vec2((bw * 0.45).max(28.0), 5.5),
-                    ),
-                    CornerRadius::same(2),
-                    p.text.gamma_multiply(0.9),
-                );
-                painter.circle_filled(
-                    egui::pos2(
-                        prof_card.left() + 44.0 + (bw * 0.45).max(28.0),
-                        prof_card.top() + 14.5,
-                    ),
-                    3.0,
-                    BLUE,
-                );
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(prof_card.left() + 40.0, prof_card.top() + 22.0),
-                        egui::vec2((bw * 0.30).max(20.0), 3.5),
-                    ),
-                    CornerRadius::same(2),
-                    p.muted.gamma_multiply(0.75),
-                );
-
-                // Bio / About card (text_border)
-                let bio_card = egui::Rect::from_min_size(
-                    egui::pos2(bx, prof_card.bottom() + 7.0),
-                    egui::vec2(bw, 26.0),
-                );
-                painter.rect_filled(bio_card, CornerRadius::same(6), p.surface_bg);
-                painter.rect_stroke(
-                    bio_card,
-                    CornerRadius::same(6),
-                    egui::Stroke::new(1.1, p.text_border),
-                    egui::StrokeKind::Inside,
-                );
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(bio_card.left() + 7.0, bio_card.top() + 7.0),
-                        egui::vec2((bw - 24.0).max(20.0), 3.5),
-                    ),
-                    CornerRadius::same(2),
-                    p.text.gamma_multiply(0.75),
-                );
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(bio_card.left() + 7.0, bio_card.top() + 14.0),
-                        egui::vec2((bw * 0.55).max(16.0), 3.5),
-                    ),
-                    CornerRadius::same(2),
-                    p.muted.gamma_multiply(0.65),
-                );
-
-                // Favorite / Badge chips (games_border)
-                let chip_y = bio_card.bottom() + 7.0;
-                let chip_w = ((bw - 8.0) / 2.0).max(26.0);
-                for c in 0..2 {
-                    let chip = egui::Rect::from_min_size(
-                        egui::pos2(bx + c as f32 * (chip_w + 8.0), chip_y),
-                        egui::vec2(chip_w, 16.0),
-                    );
-                    painter.rect_filled(chip, CornerRadius::same(5), p.card_bg);
-                    painter.rect_stroke(
-                        chip,
-                        CornerRadius::same(5),
-                        egui::Stroke::new(1.0, p.games_border),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(10),
-                    egui::Stroke::new(1.2, p.border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Profile").size(12.0).strong().color(p.muted));
-                });
-            });
-        };
-
-        let draw_login = |ui: &mut egui::Ui, w: f32| {
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(w, preview_h),
-                    egui::Sense::hover(),
-                );
-                let painter = ui.painter();
-                let login_bg = if dark {
-                    Color32::from_rgb(17, 19, 25)
-                } else {
-                    Color32::from_rgb(245, 246, 250)
-                };
-                painter.rect_filled(rect, CornerRadius::same(10), login_bg);
-
-                // Real live miniature sideways-scrolling Ferris & Roblox backdrop!
-                draw_login_marquee(ui, rect, t, dark, 0.36);
-
-                // Mini centered Login card
-                let card_rect = egui::Rect::from_center_size(
-                    rect.center(),
-                    egui::vec2((w * 0.60).clamp(96.0, 146.0), 88.0),
-                );
-                let card_bg = if dark {
-                    Color32::from_rgba_unmultiplied(21, 25, 34, 242)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 253, 250, 245)
-                };
-                let card_border = if dark {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 130, 72, 70)
-                };
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(
-                    card_rect.translate(egui::vec2(0.0, 3.0)),
-                    CornerRadius::same(9),
-                    Color32::from_black_alpha(if dark { 80 } else { 28 }),
-                );
-                painter.rect_filled(card_rect, CornerRadius::same(9), card_bg);
-                painter.rect_stroke(
-                    card_rect,
-                    CornerRadius::same(9),
-                    egui::Stroke::new(1.0, card_border),
-                    egui::StrokeKind::Inside,
-                );
-
-                // Mini static logo
-                let logo_rect = egui::Rect::from_center_size(
-                    egui::pos2(card_rect.center().x, card_rect.top() + 14.0),
-                    egui::vec2(14.0, 14.0),
-                );
-                egui::Image::new(egui::include_image!("../../assets/logo.png"))
-                    .paint_at(ui, logo_rect);
-
-                // Mini title + subtitle bars
-                painter.rect_filled(
-                    egui::Rect::from_center_size(
-                        egui::pos2(card_rect.center().x, card_rect.top() + 27.0),
-                        egui::vec2(46.0, 4.5),
-                    ),
-                    CornerRadius::same(2),
-                    p.text.gamma_multiply(0.88),
-                );
-                painter.rect_filled(
-                    egui::Rect::from_center_size(
-                        egui::pos2(card_rect.center().x, card_rect.top() + 35.0),
-                        egui::vec2(64.0, 3.0),
-                    ),
-                    CornerRadius::same(1),
-                    p.muted.gamma_multiply(0.7),
-                );
-
-                // Mini white QR square hint + tactile orange button
-                let qr_mini = egui::Rect::from_center_size(
-                    egui::pos2(card_rect.center().x, card_rect.top() + 52.0),
-                    egui::vec2(18.0, 18.0),
-                );
-                painter.rect_filled(qr_mini, CornerRadius::same(3), Color32::WHITE);
-                painter.rect_filled(
-                    qr_mini.shrink(4.0),
-                    CornerRadius::same(1),
-                    Color32::from_rgb(28, 32, 40),
-                );
-
-                let btn_rect = egui::Rect::from_center_size(
-                    egui::pos2(card_rect.center().x, card_rect.bottom() - 14.0),
-                    egui::vec2(card_rect.width() - 28.0, 14.0),
-                );
-                painter.rect_filled(
-                    btn_rect.translate(egui::vec2(0.0, 2.0)),
-                    CornerRadius::same(4),
-                    Color32::from_rgb(168, 70, 28),
-                );
-                painter.rect_filled(
-                    btn_rect,
-                    CornerRadius::same(4),
-                    Color32::from_rgb(255, 107, 43),
-                );
-
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(10),
-                    egui::Stroke::new(1.2, p.border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Login").size(12.0).strong().color(p.muted));
-                });
-            });
-        };
-
-        match tab {
-            0 => draw_home(ui, card_w),
-            1 => draw_profile(ui, card_w),
-            _ => draw_login(ui, card_w),
-        }
     }
 
     fn settings_updates_card(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
@@ -1971,24 +1469,23 @@ impl RustBlox {
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("RustBlox Updates").size(17.0).strong());
+                ui.label(RichText::new("DXMproject Updates").font(crate::theme::bold(17.0)));
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(p.surface_bg)
                     .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(6)
+                    .corner_radius(14)
                     .inner_margin(egui::Margin::symmetric(7, 2))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(11.0)
-                                .strong()
+                                .font(crate::theme::bold(11.0))
                                 .color(p.muted),
                         );
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Releases").clicked() {
-                        acts.push(Action::OpenUrl(RUSTBLOX_RELEASES_URL.to_string()));
+                    if let Some(url) = releases_url().filter(|_| ui.button("Releases").clicked()) {
+                        acts.push(Action::OpenUrl(url));
                     }
                     let check_label = if self.app_update_checking {
                         "Checking..."
@@ -2008,23 +1505,23 @@ impl RustBlox {
             });
 
             ui.add_space(4.0);
-            small_text(
+            hint(
                 ui,
-                "Download new RustBlox versions and UI updates directly inside the app — only when you click Update."
+                "New versions come from this project's GitHub releases. Each download is checked against GitHub's checksum before it is installed, and nothing is installed until you click Update."
                     .to_string(),
             );
             ui.add_space(6.0);
             let prev_auto_check = self.settings.auto_check_updates;
-            ui.checkbox(
+            toggle(ui, 
                 &mut self.settings.auto_check_updates,
-                "Check for RustBlox updates on startup (never installs automatically)",
+                "Tell me about new versions within 10 minutes of their release",
             );
             if self.settings.auto_check_updates != prev_auto_check {
                 save_settings(&self.settings);
                 self.status = if self.settings.auto_check_updates {
-                    "Startup RustBlox update checks enabled.".to_string()
+                    "Watching for new versions.".to_string()
                 } else {
-                    "Startup RustBlox update checks disabled — click Check for Updates anytime."
+                    "No longer watching for new versions. Check for Updates still works."
                         .to_string()
                 };
             }
@@ -2055,7 +1552,7 @@ impl RustBlox {
                     egui::ProgressBar::new(frac)
                         .text(bar_text)
                         .animate(true)
-                        .corner_radius(6),
+                        .corner_radius(14),
                 );
             } else if let Some(rel) = self.app_update_available.clone() {
                 ui.add_space(10.0);
@@ -2065,7 +1562,7 @@ impl RustBlox {
                 egui::Frame::new()
                     .fill(p.surface_bg)
                     .stroke(egui::Stroke::new(1.0, GREEN.gamma_multiply(0.55)))
-                    .corner_radius(10)
+                    .corner_radius(14)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2077,7 +1574,7 @@ impl RustBlox {
                             } else {
                                 format!("New version ready: v{}", rel.version)
                             };
-                            ui.label(RichText::new(heading).size(13.5).strong().color(GREEN));
+                            ui.label(RichText::new(heading).font(crate::theme::bold(13.5)).color(GREEN));
                             if rel.exe_size > 0 && !already_patched {
                                 let name_prefix = rel
                                     .exe_name
@@ -2098,7 +1595,7 @@ impl RustBlox {
                                 |ui| {
                                     if already_patched {
                                         if self.app_staged_patch.is_some()
-                                            && ui.small_button("Restart Now").clicked()
+                                            && crate::ui::widgets::pill(ui, None, "Restart Now", crate::ui::widgets::Fill::Glass, 28.0).clicked()
                                         {
                                             self.start_app_update_download(true);
                                         }
@@ -2110,15 +1607,14 @@ impl RustBlox {
                                                         "Apply Patch v{}",
                                                         rel.version
                                                     ))
-                                                    .size(12.0)
-                                                    .strong()
+                                                    .font(crate::theme::bold(12.0))
                                                     .color(accent_fg),
                                                 )
                                                 .fill(accent)
-                                                .corner_radius(7),
+                                                .corner_radius(14),
                                             )
                                             .on_hover_text(
-                                                "Applies patch in background without closing RustBlox",
+                                                "Applies patch in background without closing DXMproject",
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
@@ -2135,15 +1631,14 @@ impl RustBlox {
                                             .add(
                                                 egui::Button::new(
                                                     RichText::new(btn_txt)
-                                                        .size(12.0)
-                                                        .strong()
+                                                        .font(crate::theme::bold(12.0))
                                                         .color(accent_fg),
                                                 )
                                                 .fill(accent)
-                                                .corner_radius(7),
+                                                .corner_radius(14),
                                             )
                                             .on_hover_text(
-                                                "Closes RustBlox, downloads update, and launches automatically",
+                                                "Closes DXMproject, downloads update, and launches automatically",
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
@@ -2156,12 +1651,12 @@ impl RustBlox {
                         });
                         if !rel.title.is_empty() && rel.title != rel.tag_name {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(&rel.title).size(12.5).strong().color(p.text));
+                            ui.label(RichText::new(&rel.title).font(crate::theme::bold(12.5)).color(p.text));
                         }
                         if !rel.notes.is_empty() {
                             ui.add_space(6.0);
                             egui::ScrollArea::vertical()
-                                .id_salt("rustblox_release_notes")
+                                .id_salt("dxmproject_release_notes")
                                 .max_height(110.0)
                                 .show(ui, |ui| {
                                     ui.add(
@@ -2183,7 +1678,7 @@ impl RustBlox {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(err).size(12.0).color(ORANGE));
                     if let Some(rel) = &self.app_update_available {
-                        if ui.small_button("Download in Browser").clicked() {
+                        if crate::ui::widgets::pill(ui, None, "Download in Browser", crate::ui::widgets::Fill::Glass, 28.0).clicked() {
                             acts.push(Action::OpenUrl(rel.html_url.clone()));
                         }
                     }

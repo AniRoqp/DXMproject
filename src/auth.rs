@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use serde_json::{json, Value};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
@@ -10,11 +11,45 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use crate::types::{BgMode, Settings, TextColorMode, User};
 
+fn local_app_data() -> PathBuf {
+    PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string()))
+}
+
 pub fn data_dir() -> PathBuf {
-    let base = env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = PathBuf::from(base).join("rustblox");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = local_app_data().join("DXMproject");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
+
+/// The app was called RustBlox before 0.3. On the first run under the new name, copy (never move)
+/// the old profile so accounts, settings and favorites carry over and the old app keeps working.
+pub fn import_legacy_profile() {
+    import_profile(&local_app_data().join("rustblox"), &local_app_data().join("DXMproject"));
+}
+
+fn import_profile(old: &Path, new: &Path) -> usize {
+    const FILES: [&str; 9] = [
+        "session.dat",
+        "accounts.dat",
+        "settings.json",
+        "recent.txt",
+        "favorites.txt",
+        "fastflags.json",
+        "seen_notifications.json",
+        "original_command.txt",
+        "username.txt",
+    ];
+    if new.exists() || !old.is_dir() || fs::create_dir_all(new).is_err() {
+        return 0;
+    }
+    FILES
+        .iter()
+        .filter(|f| fs::copy(old.join(f), new.join(f)).is_ok())
+        .count()
 }
 
 pub fn log(msg: &str) {
@@ -78,6 +113,9 @@ fn opt_rgb_json(c: Option<[u8; 3]>) -> Value {
     }
 }
 
+/// Bumped when a redesign makes saved appearance settings meaningless.
+const LOOK: u64 = 2;
+
 pub fn load_settings() -> Settings {
     let Ok(text) = fs::read_to_string(data_dir().join("settings.json")) else {
         return Settings::default();
@@ -103,8 +141,8 @@ pub fn load_settings() -> Settings {
         Some("dark") => TextColorMode::Dark,
         _ => TextColorMode::Auto,
     };
-    Settings {
-        dark: v["dark"].as_bool().unwrap_or(false),
+    let loaded = Settings {
+        dark: v["dark"].as_bool().unwrap_or(def.dark),
         bg_mode,
         bg_color,
         bg_wallpaper,
@@ -137,7 +175,7 @@ pub fn load_settings() -> Settings {
         corner_roundness: v["corner_roundness"]
             .as_u64()
             .and_then(|n| u8::try_from(n).ok())
-            .map(|n| n.clamp(6, 22))
+            .map(|n| n.clamp(6, 28))
             .unwrap_or(def.corner_roundness),
         discord_rpc_enabled: v["discord_rpc_enabled"]
             .as_bool()
@@ -163,6 +201,36 @@ pub fn load_settings() -> Settings {
         auto_close_roblox: v["auto_close_roblox"].as_bool().unwrap_or(true),
         notifications_silent: v["notifications_silent"].as_bool().unwrap_or(false),
         auto_check_updates: v["auto_check_updates"].as_bool().unwrap_or(true),
+        overlay: crate::overlay::OverlayConfig::from_json(&v["overlay"]),
+        avatar_stack: v["avatar_stack"].as_bool().unwrap_or(true),
+        avatar_autosave: v["avatar_autosave"].as_bool().unwrap_or(true),
+        servers: crate::servers::ServerConfig::from_json(&v["servers"]),
+        layout: crate::layout::Layout::from_json(&v["layout"]),
+        native_frame: v["native_frame"].as_bool().unwrap_or(false),
+        robux_currency: v["robux_currency"].as_str().filter(|c| c.len() == 3).unwrap_or_default().to_owned(),
+    };
+    if v["look"].as_u64() == Some(LOOK) {
+        return loaded;
+    }
+    // Saved by the old design. Its colours were picked for that design, so start from the new
+    // one; everything that isn't about looks is kept.
+    Settings {
+        dark: def.dark,
+        bg_mode: def.bg_mode,
+        bg_color: def.bg_color,
+        bg_wallpaper: def.bg_wallpaper,
+        bg_overlay: def.bg_overlay,
+        text_mode: def.text_mode,
+        borders_color: None,
+        profile_color: None,
+        friends_color: None,
+        games_border_color: None,
+        text_border_color: None,
+        glass_edition: def.glass_edition,
+        glass_opacity: def.glass_opacity,
+        glass_highlight: def.glass_highlight,
+        corner_roundness: def.corner_roundness,
+        ..loaded
     }
 }
 
@@ -179,6 +247,7 @@ pub fn save_settings(s: &Settings) {
         TextColorMode::Dark => "dark",
     };
     let v = serde_json::json!({
+        "look": LOOK,
         "dark": s.dark,
         "bg_mode": mode_str,
         "bg_color": [s.bg_color[0], s.bg_color[1], s.bg_color[2]],
@@ -207,6 +276,13 @@ pub fn save_settings(s: &Settings) {
         "auto_close_roblox": s.auto_close_roblox,
         "notifications_silent": s.notifications_silent,
         "auto_check_updates": s.auto_check_updates,
+        "overlay": s.overlay.to_json(),
+        "avatar_stack": s.avatar_stack,
+        "avatar_autosave": s.avatar_autosave,
+        "servers": s.servers.to_json(),
+        "robux_currency": s.robux_currency,
+        "layout": s.layout.to_json(),
+        "native_frame": s.native_frame,
     });
     if let Ok(text) = serde_json::to_string_pretty(&v) {
         let _ = fs::write(data_dir().join("settings.json"), text);
@@ -499,6 +575,25 @@ mod tests {
             verified: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn legacy_profile_is_copied_once_and_left_in_place() {
+        let root = env::temp_dir().join(format!("dxm_import_test_{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("settings.json"), "{}").unwrap();
+        fs::write(old.join("log.txt"), "noise").unwrap();
+
+        assert_eq!(import_profile(&old, &new), 1);
+        assert!(old.join("settings.json").exists() && new.join("settings.json").exists());
+        assert!(!new.join("log.txt").exists());
+
+        // A later run must not overwrite what the user changed since.
+        fs::write(new.join("settings.json"), "changed").unwrap();
+        assert_eq!(import_profile(&old, &new), 0);
+        assert_eq!(fs::read_to_string(new.join("settings.json")).unwrap(), "changed");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

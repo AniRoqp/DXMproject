@@ -1,38 +1,29 @@
-﻿use eframe::egui::{self, RichText};
-use crate::app::RustBlox;
-use crate::theme::RED;
+use eframe::egui;
+
+use crate::app::DxmApp;
 use crate::types::Action;
+use crate::ui::icons::Icon;
+use crate::ui::shell::arrive;
 use crate::ui::widgets::*;
 
-impl RustBlox {
+impl DxmApp {
     pub fn page_search(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(format!("Results for \"{}\"", self.searched))
-                .size(24.0)
-                .strong(),
-        );
-        ui.add_space(10.0);
+        page_title(ui, &format!("Results for “{}”", self.searched));
+        ui.add_space(14.0);
         if self.searching {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Searching...");
-            });
+            skeleton_grid(ui, 3);
+            return;
         }
         match &self.results {
-            Some(Err(e)) => {
-                ui.colored_label(RED, e);
-            }
+            Some(Err(e)) => notice(ui, Icon::Close, "Search failed", e),
             Some(Ok(v)) if v.is_empty() => {
-                ui.label("No games found.");
+                notice(ui, Icon::Search, "No games found", "Try fewer words, or paste a game link.");
             }
             Some(Ok(v)) => {
                 let preview = self.current_card_preview();
-                wide_grid(ui, v, &self.wide, preview, acts);
+                arrive(ui, 0, |ui| wide_grid(ui, v, &self.wide, preview, acts));
             }
             None => {}
         }
-        ui.add_space(20.0);
     }
-
 }

@@ -16,8 +16,20 @@ use serde_json::Value;
 use crate::auth::load_settings;
 use crate::theme::{apply_theme, install_fonts, theme_accent};
 
-pub const RUSTBLOX_REPO: &str = "gothssmy-design/rustblox";
-pub const RUSTBLOX_RELEASES_URL: &str = "https://github.com/gothssmy-design/rustblox/releases";
+/// GitHub `owner/repo` that publishes DXMproject builds. `None` turns the self-updater off.
+/// A fork that publishes its own builds changes this line.
+///
+/// This must not point at RustBlox, the project this app was forked from: its releases would be
+/// installed over this executable.
+pub const RELEASES_REPO: Option<&str> = Some("AniRoqp/DXMproject");
+
+/// How often a running DXMproject looks for a new version. Asking again costs GitHub and this PC
+/// next to nothing when there is none: the answer is an empty "not changed".
+pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+
+pub fn releases_url() -> Option<String> {
+    RELEASES_REPO.map(|repo| format!("https://github.com/{repo}/releases"))
+}
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +39,7 @@ pub enum UpdateKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RustBloxRelease {
+pub struct AppRelease {
     pub version: String,
     pub tag_name: String,
     pub kind: UpdateKind,
@@ -37,6 +49,8 @@ pub struct RustBloxRelease {
     pub exe_url: Option<String>,
     pub exe_name: Option<String>,
     pub exe_size: u64,
+    /// SHA-256 of the program as GitHub worked it out when it was uploaded.
+    pub exe_sha256: String,
     pub hotfix_url: Option<String>,
 }
 
@@ -54,6 +68,7 @@ pub struct UpdaterArgs {
     pub to_ver: String,
     pub exe_url: String,
     pub exe_size: u64,
+    pub exe_sha256: String,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -104,7 +119,7 @@ pub fn classify_update_kind(
     }
 }
 
-pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<RustBloxRelease> {
+pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<AppRelease> {
     if v["draft"].as_bool().unwrap_or(false) {
         return None;
     }
@@ -126,11 +141,12 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<R
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(RUSTBLOX_RELEASES_URL)
+        .unwrap_or_default()
         .to_string();
     let kind = classify_update_kind(&tag_name, current_version, &title, &notes);
 
     let mut chosen_exe: Option<(String, String, u64, bool)> = None;
+    let mut exe_sha256 = String::new();
     let mut hotfix_url: Option<String> = None;
     if let Some(assets) = v["assets"].as_array() {
         for a in assets {
@@ -148,7 +164,7 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<R
             if !lower.ends_with(".exe") {
                 continue;
             }
-            let preferred = lower.contains("rustblox");
+            let preferred = lower.contains("dxmproject");
             let size = a["size"].as_u64().unwrap_or(0);
             let replace = match &chosen_exe {
                 None => true,
@@ -156,6 +172,8 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<R
             };
             if replace {
                 chosen_exe = Some((url.to_string(), name.to_string(), size, preferred));
+                exe_sha256 =
+                    a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).unwrap_or_default().to_ascii_lowercase();
             }
         }
     }
@@ -165,7 +183,7 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<R
         None => (None, None, 0),
     };
 
-    Some(RustBloxRelease {
+    Some(AppRelease {
         version: normalized_ver,
         tag_name,
         kind,
@@ -175,22 +193,32 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<R
         exe_url,
         exe_name,
         exe_size,
+        exe_sha256,
         hotfix_url,
     })
 }
 
-pub fn check_rustblox_update() -> Result<Option<RustBloxRelease>, String> {
-    let url = format!("https://api.github.com/repos/{RUSTBLOX_REPO}/releases/latest");
+pub fn check_app_update() -> Result<Option<AppRelease>, String> {
+    let Some(repo) = RELEASES_REPO else {
+        return Ok(None);
+    };
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    // The last answer and its mark. Asking with the mark doesn't count against GitHub's limit as
+    // long as nothing changed.
+    static LAST: Mutex<Option<(String, Value)>> = Mutex::new(None);
+    let last = LAST.lock().ok().and_then(|l| l.clone());
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(12))
         .build();
-    let resp = match agent
+    let mut req = agent
         .get(&url)
-        .set("User-Agent", concat!("rustblox/", env!("CARGO_PKG_VERSION")))
-        .set("Accept", "application/vnd.github+json")
-        .call()
-    {
+        .set("User-Agent", concat!("dxmproject/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/vnd.github+json");
+    if let Some((mark, _)) = &last {
+        req = req.set("If-None-Match", mark);
+    }
+    let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(ureq::Error::Status(code, _)) => {
@@ -198,8 +226,15 @@ pub fn check_rustblox_update() -> Result<Option<RustBloxRelease>, String> {
         }
         Err(e) => return Err(format!("Could not reach update server: {e}")),
     };
+    if let (304, Some((_, json))) = (resp.status(), &last) {
+        return Ok(parse_github_release_update(json, env!("CARGO_PKG_VERSION")));
+    }
+    let mark = resp.header("etag").map(str::to_owned);
     let text = resp.into_string().map_err(|e| e.to_string())?;
     let json: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if let (Some(mark), Ok(mut l)) = (mark, LAST.lock()) {
+        *l = Some((mark, json.clone()));
+    }
     Ok(parse_github_release_update(&json, env!("CARGO_PKG_VERSION")))
 }
 
@@ -232,7 +267,7 @@ pub fn download_hotfix(url: &str) -> Result<LiveHotfix, String> {
         .build();
     let resp = agent
         .get(url)
-        .set("User-Agent", concat!("rustblox/", env!("CARGO_PKG_VERSION")))
+        .set("User-Agent", concat!("dxmproject/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("Failed fetching hotfix: {e}"))?;
     let text = resp.into_string().map_err(|e| e.to_string())?;
@@ -251,7 +286,7 @@ fn companion_path(exe: &Path, suffix: &str) -> Result<PathBuf, String> {
 }
 
 fn temp_updater_path() -> PathBuf {
-    std::env::temp_dir().join("rustblox_updater.exe")
+    std::env::temp_dir().join("dxmproject_updater.exe")
 }
 
 pub fn cleanup_old_binary() {
@@ -278,15 +313,57 @@ pub fn cleanup_old_binary() {
     }
 }
 
+/// SHA-256 by Windows itself.
+struct Sha256(windows_sys::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE);
+
+impl Sha256 {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::Security::Cryptography::{BCryptCreateHash, BCRYPT_SHA256_ALG_HANDLE};
+        let mut h = std::ptr::null_mut();
+        let code = unsafe {
+            BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0)
+        };
+        (code == 0).then_some(Self(h))
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        use windows_sys::Win32::Security::Cryptography::BCryptHashData;
+        unsafe { BCryptHashData(self.0, bytes.as_ptr(), bytes.len() as u32, 0) };
+    }
+
+    fn hex(self) -> String {
+        use windows_sys::Win32::Security::Cryptography::BCryptFinishHash;
+        let mut out = [0u8; 32];
+        let code = unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), 32, 0) };
+        if code == 0 { out.iter().map(|b| format!("{b:02x}")).collect() } else { String::new() }
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Security::Cryptography::BCryptDestroyHash(self.0) };
+    }
+}
+
+/// Only files of this project's own releases are ever installed.
+fn is_own_download(url: &str) -> bool {
+    RELEASES_REPO.is_some_and(|repo| url.starts_with(&format!("https://github.com/{repo}/releases/download/")))
+}
+
 fn stream_download_exe(
     exe_url: &str,
     dest_path: &Path,
     expected_size: u64,
+    expected_sha256: &str,
     downloaded: &AtomicU64,
     total: &AtomicU64,
     cancelled: Option<&AtomicBool>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
+    if expected_sha256.len() != 64 {
+        return Err("This release has no checksum, so it can't be checked. Please download it by hand.".to_string());
+    }
+    let mut sha = Sha256::new().ok_or("Windows could not start checking the download.")?;
     downloaded.store(0, Ordering::Relaxed);
     total.store(expected_size, Ordering::Relaxed);
     ctx.request_repaint();
@@ -297,7 +374,7 @@ fn stream_download_exe(
         .build();
     let resp = agent
         .get(exe_url)
-        .set("User-Agent", concat!("rustblox/", env!("CARGO_PKG_VERSION")))
+        .set("User-Agent", concat!("dxmproject/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
 
@@ -312,7 +389,7 @@ fn stream_download_exe(
 
     let mut file = fs::File::create(dest_path).map_err(|e| {
         format!(
-            "Cannot write to {} ({e}). Move rustblox.exe to a writable folder or update manually.",
+            "Cannot write to {} ({e}). Move DXMproject.exe to a writable folder or update manually.",
             dest_path
                 .parent()
                 .map(|p| p.display().to_string())
@@ -348,6 +425,7 @@ fn stream_download_exe(
             let _ = fs::remove_file(dest_path);
             format!("Failed writing update file: {e}")
         })?;
+        sha.add(&buf[..n]);
         bytes_written += n as u64;
         downloaded.store(bytes_written, Ordering::Relaxed);
         ctx.request_repaint();
@@ -361,6 +439,10 @@ fn stream_download_exe(
     if bytes_written < 64 * 1024 || header != *b"MZ" {
         let _ = fs::remove_file(dest_path);
         return Err("Downloaded file is not a valid Windows executable.".to_string());
+    }
+    if sha.hex() != expected_sha256 {
+        let _ = fs::remove_file(dest_path);
+        return Err("The download is damaged or was changed on the way. Nothing was installed.".to_string());
     }
     Ok(())
 }
@@ -405,7 +487,7 @@ fn swap_binary_with_retries(target_exe: &Path, staged_exe: &Path) -> Result<(), 
 }
 
 pub fn apply_small_patch_without_restart(
-    release: &RustBloxRelease,
+    release: &AppRelease,
     downloaded: &AtomicU64,
     total: &AtomicU64,
     ctx: &egui::Context,
@@ -415,6 +497,9 @@ pub fn apply_small_patch_without_restart(
         None => None,
     };
     let staged = if let Some(exe_url) = &release.exe_url {
+        if !is_own_download(exe_url) {
+            return Err("This download is not from DXMproject's own releases.".to_string());
+        }
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Could not locate current executable: {e}"))?;
         let staged_path = companion_path(&current_exe, ".staged")?;
@@ -422,6 +507,7 @@ pub fn apply_small_patch_without_restart(
             exe_url,
             &staged_path,
             release.exe_size,
+            &release.exe_sha256,
             downloaded,
             total,
             None,
@@ -437,7 +523,7 @@ pub fn apply_small_patch_without_restart(
     Ok((hotfix, staged))
 }
 
-pub fn launch_updater_process(release: &RustBloxRelease) -> Result<(), String> {
+pub fn launch_updater_process(release: &AppRelease) -> Result<(), String> {
     let exe_url = release
         .exe_url
         .as_deref()
@@ -455,6 +541,7 @@ pub fn launch_updater_process(release: &RustBloxRelease) -> Result<(), String> {
         .arg(&release.version)
         .arg(exe_url)
         .arg(release.exe_size.to_string())
+        .arg(&release.exe_sha256)
         .spawn()
         .map_err(|e| format!("Could not launch updater window: {e}"))?;
     Ok(())
@@ -479,7 +566,7 @@ pub fn launch_quiet_apply_on_exit(staged_exe: &Path) {
 }
 
 pub fn try_parse_updater_cli(args: &[String]) -> Option<UpdaterArgs> {
-    if args.get(1).map(|s| s.as_str()) != Some("--updater") || args.len() < 7 {
+    if args.get(1).map(|s| s.as_str()) != Some("--updater") || args.len() < 8 {
         return None;
     }
     Some(UpdaterArgs {
@@ -488,6 +575,7 @@ pub fn try_parse_updater_cli(args: &[String]) -> Option<UpdaterArgs> {
         to_ver: args[4].clone(),
         exe_url: args[5].clone(),
         exe_size: args[6].parse::<u64>().unwrap_or(0),
+        exe_sha256: args[7].clone(),
     })
 }
 
@@ -517,7 +605,7 @@ struct UpdaterShared {
     phase: UpdaterPhase,
 }
 
-struct RustBloxUpdaterApp {
+struct UpdaterApp {
     args: UpdaterArgs,
     downloaded: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
@@ -528,7 +616,7 @@ struct RustBloxUpdaterApp {
     worker_started: bool,
 }
 
-impl RustBloxUpdaterApp {
+impl UpdaterApp {
     fn new(args: UpdaterArgs) -> Self {
         let total = args.exe_size;
         Self {
@@ -573,15 +661,15 @@ impl RustBloxUpdaterApp {
                 }
             };
 
-            if let Err(e) = stream_download_exe(
-                &args.exe_url,
-                &staging,
-                args.exe_size,
-                &downloaded,
-                &total,
-                Some(&cancelled),
-                &ctx_bg,
-            ) {
+            let got = if !is_own_download(&args.exe_url) {
+                Err("This download is not from DXMproject's own releases.".to_string())
+            } else {
+                let stop = Some(&*cancelled);
+                stream_download_exe(
+                    &args.exe_url, &staging, args.exe_size, &args.exe_sha256, &downloaded, &total, stop, &ctx_bg,
+                )
+            };
+            if let Err(e) = got {
                 if let Ok(mut g) = shared.lock() {
                     g.phase = UpdaterPhase::Failed(e);
                 }
@@ -630,7 +718,7 @@ const UPDATER_TRACK_COLOR: Color32 = Color32::from_rgb(44, 49, 59);
 const UPDATER_TEXT_COLOR: Color32 = Color32::from_rgb(242, 244, 248);
 const UPDATER_MUTED_COLOR: Color32 = Color32::from_rgb(164, 171, 184);
 
-impl eframe::App for RustBloxUpdaterApp {
+impl eframe::App for UpdaterApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [
             UPDATER_BG_BLACK_LIGHT.r() as f32 / 255.0,
@@ -735,7 +823,7 @@ impl eframe::App for RustBloxUpdaterApp {
 
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("Updating RustBlox")
+                        RichText::new("Updating DXMproject")
                             .size(18.0)
                             .strong()
                             .color(UPDATER_TEXT_COLOR),
@@ -802,7 +890,7 @@ impl eframe::App for RustBloxUpdaterApp {
                                     }
                                 }
                                 UpdaterPhase::Installing => "Installing update...".to_string(),
-                                UpdaterPhase::Launching => "Starting RustBlox...".to_string(),
+                                UpdaterPhase::Launching => "Starting DXMproject...".to_string(),
                                 UpdaterPhase::Failed(_) => String::new(),
                             };
                             ui.add(
@@ -839,17 +927,39 @@ pub fn run_updater_window(args: UpdaterArgs) -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
-    crate::graphics::run_native_with_fallback("Updating RustBlox", options, &[], move |cc| {
+    crate::graphics::run_native_with_fallback("Updating DXMproject", options, &[], move |cc| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        install_fonts(&cc.egui_ctx);
+        install_fonts(&cc.egui_ctx, crate::theme::read_system_fonts());
+        crate::ui::glass::install(&cc.egui_ctx, crate::ui::glass::SkinPixels::decode());
         apply_theme(&cc.egui_ctx, &settings);
-        Ok(Box::new(RustBloxUpdaterApp::new(args.clone())))
+        Ok(Box::new(UpdaterApp::new(args.clone())))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums_match_the_standard() {
+        let mut h = Sha256::new().unwrap();
+        h.add(b"a");
+        h.add(b"bc");
+        assert_eq!(h.hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn only_our_own_releases_are_installed() {
+        assert!(is_own_download("https://github.com/AniRoqp/DXMproject/releases/download/v1.0.0/DXMproject.exe"));
+        for bad in [
+            "https://github.com/gothssmy-design/rustblox/releases/download/v1/x.exe",
+            "https://github.com/AniRoqp/DXMproject-evil/releases/download/v1/x.exe",
+            "https://github.com.evil.test/AniRoqp/DXMproject/releases/download/v1/x.exe",
+            "http://github.com/AniRoqp/DXMproject/releases/download/v1/x.exe",
+        ] {
+            assert!(!is_own_download(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn semver_parsing_and_comparison_work() {
@@ -885,7 +995,7 @@ mod tests {
             "name": "Small Bugfix Patch",
             "body": "- Fixed friend sync\n- Live FastFlag hotfix",
             "draft": false,
-            "html_url": "https://github.com/gothssmy-design/rustblox/releases/tag/v0.1.2",
+            "html_url": "https://github.com/example/dxmproject/releases/tag/v0.1.2",
             "assets": [
                 {
                     "name": "hotfix.json",
@@ -893,19 +1003,19 @@ mod tests {
                     "browser_download_url": "https://example.com/hotfix.json"
                 },
                 {
-                    "name": "rustblox.exe",
+                    "name": "dxmproject.exe",
                     "size": 8500000,
-                    "browser_download_url": "https://example.com/rustblox.exe"
+                    "browser_download_url": "https://example.com/dxmproject.exe"
                 }
             ]
         });
         let rel = parse_github_release_update(&json, "0.1.0").expect("should detect newer release");
         assert_eq!(rel.version, "0.1.2");
         assert_eq!(rel.kind, UpdateKind::Patch);
-        assert_eq!(rel.exe_name.as_deref(), Some("rustblox.exe"));
+        assert_eq!(rel.exe_name.as_deref(), Some("dxmproject.exe"));
         assert_eq!(
             rel.exe_url.as_deref(),
-            Some("https://example.com/rustblox.exe")
+            Some("https://example.com/dxmproject.exe")
         );
         assert_eq!(
             rel.hotfix_url.as_deref(),
@@ -945,7 +1055,8 @@ mod tests {
 
         let server_payload = fake_pe.clone();
         let server = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { return };
                 let mut req = [0u8; 1024];
                 let _ = stream.read(&mut req);
                 let header = format!(
@@ -958,22 +1069,33 @@ mod tests {
         });
 
         let dir = std::env::temp_dir().join(format!(
-            "rustblox_updater_test_{}",
+            "dxmproject_updater_test_{}",
             std::process::id()
         ));
         let _ = fs::create_dir_all(&dir);
-        let target_exe = dir.join("rustblox.exe");
-        let staged_exe = dir.join("rustblox.exe.new");
+        let target_exe = dir.join("dxmproject.exe");
+        let staged_exe = dir.join("dxmproject.exe.new");
         fs::write(&target_exe, b"OLD_VERSION_BYTES").unwrap();
 
         let dl = AtomicU64::new(0);
         let total = AtomicU64::new(0);
         let ctx = egui::Context::default();
-        let url = format!("http://{addr}/rustblox.exe");
+        let url = format!("http://{addr}/dxmproject.exe");
+        let mut sha = Sha256::new().unwrap();
+        sha.add(&fake_pe);
+        let sha = sha.hex();
+
+        let wrong = "0".repeat(64);
+        let size = fake_pe.len() as u64;
+        let refused = stream_download_exe(&url, &staged_exe, size, &wrong, &dl, &total, None, &ctx);
+        assert!(refused.is_err() && !staged_exe.exists(), "a changed file must not stay around");
+        assert!(stream_download_exe(&url, &staged_exe, size, "", &dl, &total, None, &ctx).is_err());
+
         stream_download_exe(
             &url,
             &staged_exe,
             fake_pe.len() as u64,
+            &sha,
             &dl,
             &total,
             None,
@@ -988,7 +1110,7 @@ mod tests {
         let swapped = fs::read(&target_exe).unwrap();
         assert_eq!(swapped.len(), fake_pe.len());
         assert_eq!(&swapped[0..6], b"MZV011");
-        let backup = fs::read(dir.join("rustblox.exe.old")).unwrap();
+        let backup = fs::read(dir.join("dxmproject.exe.old")).unwrap();
         assert_eq!(backup, b"OLD_VERSION_BYTES");
 
         let _ = server.join();
