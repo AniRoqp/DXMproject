@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! What Robux cost: the packs Roblox sells to this PC right now, and what Premium costs in the App
 //! Stores of other countries.
 //!
@@ -9,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::api::{agent, get_json};
+use crate::api::{Call, WEB};
 use crate::auth::data_dir;
 
 pub const SHOP: &str = "https://www.roblox.com/upgrades/robux";
@@ -41,10 +44,10 @@ impl Pack {
 
 /// The packs for this PC's country, best value first.
 pub fn fetch_packs() -> Result<Vec<Pack>, String> {
-    let page = agent().get(SHOP).call().map_err(|e| e.to_string()).and_then(|r| r.into_string().map_err(|e| e.to_string()));
+    let page = WEB.get(SHOP).call().map_err(|e| e.to_string()).and_then(|r| r.into_string().map_err(|e| e.to_string()));
     let mut packs = page.as_deref().ok().and_then(read_shop).unwrap_or_default();
     if packs.is_empty() {
-        packs = read_products(&get_json("https://premiumfeatures.roblox.com/v1/products")?);
+        packs = read_products(&Call::get("premiumfeatures", "v1/products").json()?);
     }
     if packs.is_empty() {
         return Err("Roblox's shop page has changed, so its prices can't be read.".to_owned());
@@ -122,14 +125,14 @@ impl Rates {
         if let Some(r) = saved.as_ref().filter(|r| r.until > now()) {
             return Ok(r.clone());
         }
-        match get_json("https://open.er-api.com/v6/latest/THB") {
+        match Call::read("https://open.er-api.com/v6/latest/THB").json() {
             Ok(v) => {
                 let r = Self::read(&v).ok_or("The exchange rates can't be read.")?;
                 let _ = std::fs::write(&file, v.to_string());
                 Ok(r)
             }
             // Yesterday's are still right to within a fraction of a percent, and say their day.
-            Err(e) => saved.ok_or(e),
+            Err(e) => saved.ok_or(e.text),
         }
     }
 
@@ -220,7 +223,7 @@ impl Country {
 
     /// Reads the three prices from the country's App Store page.
     pub fn read(&self) -> Result<[f64; 3], String> {
-        let page = agent().get(&self.page()).call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?;
+        let page = WEB.get(&self.page()).call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?;
         read_store(&page).ok_or_else(|| "No prices on the page.".to_owned())
     }
 }

@@ -8,6 +8,9 @@ on:
 
 permissions:
   contents: write
+  # For the signed record of who built the file, and from what.
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -38,8 +41,13 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked
 
+      - name: Sign a record that this repository built it
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: target/release/DXMproject.exe
+
       - name: Publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" target/release/DXMproject.exe --title "DXMproject $GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" target/release/DXMproject.exe LICENSE NOTICE THIRD-PARTY.txt --title "DXMproject $GITHUB_REF_NAME" --generate-notes --verify-tag

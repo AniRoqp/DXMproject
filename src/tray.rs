@@ -1,815 +1,858 @@
-use std::cell::RefCell;
-use std::env;
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
+//! The icon beside the clock, the meeting point for a second start, and "start with Windows".
+//!
+//! The icon belongs to a hidden window on a thread of its own, which sleeps until a message comes.
+//! A second start of the program finds the first one by that window, so the window is there even
+//! while the icon is switched off.
+
+use std::cell::OnceCell;
+use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use eframe::egui;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IDI_APPLICATION,
-    LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 
-use crate::types::Msg;
+use crate::app::DEMO;
 
-const RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_APPROVED_REG_PATH: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const STARTUP_VALUE_NAME: &str = "DXMproject";
+/// Other versions of the program look for exactly this class and title, and send `WM_SHOW_YOURSELF`.
+const WINDOW_CLASS: &str = "DXMprojectTrayHostWindow";
+const WINDOW_TITLE: &str = "DXMprojectTrayHost";
+const WM_SHOW_YOURSELF: u32 = WM_APP + 4;
+const ANSWER_MS: u32 = 400;
 
-const TRAY_WINDOW_CLASS: &str = "DXMprojectTrayHostWindow";
-const TRAY_WINDOW_TITLE: &str = "DXMprojectTrayHost";
-const TRAY_ICON_UID: u32 = 1;
+const WM_ICON: u32 = WM_APP + 1;
+const WM_APPLY: u32 = WM_APP + 2;
+const ICON_ID: u32 = 1;
 
-const WM_APP_TRAY: u32 = WM_APP + 1;
-const WM_APP_SYNC: u32 = WM_APP + 2;
-const WM_APP_QUIT: u32 = WM_APP + 3;
-const WM_APP_RESTORE: u32 = WM_APP + 4;
-
-const CMD_SHOW_WINDOW: usize = 1001;
-const CMD_HIDE_WINDOW: usize = 1002;
-const CMD_OPEN_SETTINGS: usize = 1003;
-const CMD_TOGGLE_DISCORD_RPC: usize = 1004;
-const CMD_CHECK_UPDATES: usize = 1005;
-const CMD_QUIT_APP: usize = 1006;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrayEvent {
-    ShowAndFocus,
-    HideToTray,
-    OpenSettings,
-    ToggleDiscordRpc,
-    CheckUpdates,
-    QuitApp,
+/// What the user picked in the menu, or by a click on the icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Show,
+    Hide,
+    Studio,
+    /// The other way than it is now.
+    Discord,
+    Settings,
+    Updates,
+    Quit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrayState {
-    pub enabled: bool,
-    pub window_visible: bool,
-    pub status_line: String,
-    pub tooltip: String,
-    pub discord_rpc_enabled: bool,
+pub struct Look {
+    /// What the icon says under the mouse. `None`: there is no icon.
+    pub icon: Option<String>,
+    pub menu: Menu,
 }
 
-impl Default for TrayState {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            window_visible: true,
-            status_line: "Idle".to_string(),
-            tooltip: "DXMproject".to_string(),
-            discord_rpc_enabled: true,
+/// What the menu depends on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Menu {
+    /// The window is on screen, not put away.
+    pub window: bool,
+    /// Who is signed in, or what is being played.
+    pub line: String,
+    /// Shown on Discord.
+    pub discord: bool,
+    /// Roblox Studio is installed.
+    pub studio: bool,
+}
+
+/// Text for Windows: UTF-16 with a 0 at the end.
+pub fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Copies what fits without cutting through a character, and leaves room for the closing 0.
+fn fill(room: &mut [u16], text: &str) {
+    room.fill(0);
+    let mut used = 0;
+    for c in text.chars() {
+        let end = used + c.len_utf16();
+        if end >= room.len() {
+            break;
         }
+        c.encode_utf16(&mut room[used..end]);
+        used = end;
     }
 }
 
-struct TrayShared {
-    desired: TrayState,
-    pending_balloon: Option<(String, String)>,
-    shutdown: bool,
+/// The hover text as Windows will show it: never empty, at most 127 units.
+fn clamp_tooltip(raw: &str) -> String {
+    let mut room = [0; 128];
+    fill(&mut room, match raw.trim() {
+        "" => "DXMproject",
+        text => text,
+    });
+    let text = room.split(|u| *u == 0).next().unwrap_or_default();
+    String::from_utf16_lossy(text)
 }
 
-pub struct TrayController {
-    hwnd: Arc<AtomicIsize>,
-    shared: Arc<Mutex<TrayShared>>,
-    join: Mutex<Option<JoinHandle<()>>>,
+impl Look {
+    fn cut(self) -> Self {
+        Self { icon: self.icon.as_deref().map(clamp_tooltip), ..self }
+    }
 }
 
-impl TrayController {
-    pub fn new(initial: TrayState, tx: Sender<Msg>, ctx: egui::Context) -> Self {
-        let hwnd = Arc::new(AtomicIsize::new(0));
-        let shared = Arc::new(Mutex::new(TrayShared {
-            desired: initial,
-            pending_balloon: None,
-            shutdown: false,
-        }));
-        let hwnd_bg = Arc::clone(&hwnd);
-        let shared_bg = Arc::clone(&shared);
-        let join = thread::Builder::new()
-            .name("dxmproject-tray".to_string())
-            .spawn(move || run_tray_loop(hwnd_bg, shared_bg, tx, ctx))
-            .ok();
-        Self {
-            hwnd,
-            shared,
-            join: Mutex::new(join),
-        }
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------- what the program asks for
+
+/// Shared by the program and the tray's thread. That thread must let go of it before it calls
+/// Windows, which may call right back into `on_message`.
+struct Wanted {
+    look: Look,
+    /// Title and text, until they have been shown.
+    balloon: Option<[String; 2]>,
+    quit: bool,
+    /// The hidden window while it can take messages; a number, since a pointer can't be shared.
+    window: Option<isize>,
+}
+
+impl Wanted {
+    fn new(look: Look) -> Self {
+        Self { look: look.cut(), balloon: None, quit: false, window: None }
     }
 
-    pub fn sync(&self, mut next: TrayState) {
-        next.tooltip = clamp_tray_tooltip(&next.tooltip);
-        let changed = {
-            let Ok(mut guard) = self.shared.lock() else {
-                return;
-            };
-            if guard.shutdown || guard.desired == next {
-                false
-            } else {
-                guard.desired = next;
-                true
-            }
-        };
-        if changed {
-            self.post_msg(WM_APP_SYNC);
+    /// There is an icon, balloons may appear, and a second start can hand over to this copy.
+    fn in_use(&self) -> bool {
+        self.look.icon.is_some() && !self.quit
+    }
+
+    /// True if the icon has to change. The menu doesn't count: it is made when it opens.
+    fn update(&mut self, look: Look) -> bool {
+        if self.quit {
+            return false;
+        }
+        let before = std::mem::replace(&mut self.look, look.cut());
+        if !self.in_use() {
+            self.balloon = None;
+        }
+        before.icon != self.look.icon
+    }
+
+    fn ask_balloon(&mut self, title: &str, body: &str) -> bool {
+        if self.in_use() {
+            self.balloon = Some([title.to_owned(), body.to_owned()]);
+        }
+        self.in_use()
+    }
+
+    /// Only ever queues the message, so this is fine while the lock is held. Holding it also means
+    /// that the window still exists.
+    fn post(&self, msg: u32) -> bool {
+        self.window.is_some_and(|w| unsafe { PostMessageW(w as HWND, msg, 0, 0) } != 0)
+    }
+}
+
+pub struct Tray {
+    wanted: Arc<Mutex<Wanted>>,
+    /// Until someone has waited for its end.
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Tray {
+    /// Returns at once. `tell` is called on the tray's own thread. If that or its window can't be
+    /// made, the program has no tray.
+    pub fn new(look: Look, tell: impl Fn(Pick) + Send + 'static) -> Self {
+        let tray = Self { wanted: Arc::new(Mutex::new(Wanted::new(look))), thread: Mutex::default() };
+        // Without a window, a real start can't mistake the demo for a running copy.
+        if !DEMO {
+            tray.start(tell);
+        }
+        tray
+    }
+
+    fn start(&self, tell: impl Fn(Pick) + Send + 'static) {
+        let wanted = self.wanted.clone();
+        let named = thread::Builder::new().name("dxmproject-tray".to_owned());
+        *lock(&self.thread) = named.spawn(move || run(wanted, Box::new(tell))).ok();
+    }
+
+    /// Cheap enough to call after every change.
+    pub fn show(&self, look: Look) {
+        let mut wanted = lock(&self.wanted);
+        if wanted.update(look) {
+            wanted.post(WM_APPLY);
         }
     }
 
     pub fn show_balloon(&self, title: &str, body: &str) {
-        {
-            let Ok(mut guard) = self.shared.lock() else {
-                return;
-            };
-            if guard.shutdown || !guard.desired.enabled {
-                return;
-            }
-            guard.pending_balloon = Some((title.to_string(), body.to_string()));
+        let mut wanted = lock(&self.wanted);
+        if wanted.ask_balloon(title, body) {
+            wanted.post(WM_APPLY);
         }
-        self.post_msg(WM_APP_SYNC);
     }
 
+    /// Takes the icon away and waits for the thread. Can be called again at any time.
     pub fn shutdown(&self) {
-        {
-            if let Ok(mut guard) = self.shared.lock() {
-                guard.shutdown = true;
-                guard.desired.enabled = false;
-                guard.pending_balloon = None;
-            }
-        }
-        let raw_hwnd = self.hwnd.load(Ordering::Acquire);
-        if raw_hwnd != 0 {
-            unsafe {
-                let h = raw_hwnd as HWND;
-                PostMessageW(h, WM_CANCELMODE, 0, 0);
-                PostMessageW(h, WM_APP_QUIT, 0, 0);
-            }
-        }
-        if let Ok(mut slot) = self.join.lock() {
-            if let Some(handle) = slot.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn post_msg(&self, msg: u32) {
-        let raw_hwnd = self.hwnd.load(Ordering::Acquire);
-        if raw_hwnd != 0 {
-            unsafe {
-                PostMessageW(raw_hwnd as HWND, msg, 0, 0);
-            }
+        let will_end = {
+            let mut wanted = lock(&self.wanted);
+            wanted.quit = true;
+            // Without a window the thread is either done or about to look at `quit`. One that can't
+            // be told is not waited for.
+            wanted.window.is_none() || wanted.post(WM_CLOSE)
+        };
+        let thread = lock(&self.thread).take();
+        if let Some(thread) = thread.filter(|_| will_end) {
+            let _ = thread.join();
         }
     }
 }
 
-impl Drop for TrayController {
+impl Drop for Tray {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-pub fn clamp_tray_tooltip(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let src = if trimmed.is_empty() {
-        "DXMproject"
-    } else {
-        trimmed
-    };
-    let mut out = String::with_capacity(src.len().min(127));
-    let mut u16_len = 0usize;
-    for ch in src.chars() {
-        let units = ch.len_utf16();
-        if u16_len + units > 127 {
+// ---------------------------------------------------------------- the menu
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Row {
+    Line,
+    /// Grey text.
+    Note(String),
+    Choice { text: &'static str, ticked: bool, pick: Pick },
+}
+
+impl Menu {
+    fn rows(&self) -> Vec<Row> {
+        let choice = |text, pick| Row::Choice { text, ticked: pick == Pick::Discord && self.discord, pick };
+        // Names of games can hold anything. Windows underlines the letter after a single `&`, and
+        // puts what follows a tab on the right.
+        let line = self.line.split_whitespace().collect::<Vec<_>>().join(" ").replace('&', "&&");
+        let window: &[(&str, Pick)] = match self.window {
+            true => &[("Focus DXMproject", Pick::Show), ("Minimize to Tray", Pick::Hide)],
+            false => &[("Open DXMproject", Pick::Show)],
+        };
+        let mut rows: Vec<Row> = window.iter().map(|(text, pick)| choice(text, *pick)).collect();
+        rows.push(Row::Note(if line.is_empty() { "Status: Idle".to_owned() } else { line }));
+        rows.push(Row::Line);
+        rows.extend(self.studio.then(|| choice("Open Roblox Studio", Pick::Studio)));
+        rows.extend([
+            choice("Discord Rich Presence", Pick::Discord),
+            choice("Settings", Pick::Settings),
+            choice("Check for Updates", Pick::Updates),
+            Row::Line,
+            choice("Quit DXMproject", Pick::Quit),
+        ]);
+        rows
+    }
+}
+
+/// Rows are numbered from 1 in the menu; 0 is what Windows reports when nothing was chosen.
+fn picked(rows: &[Row], number: i32) -> Option<Pick> {
+    match rows.get(usize::try_from(number).ok()?.checked_sub(1)?)? {
+        Row::Choice { pick, .. } => Some(*pick),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- the hidden window
+
+struct Icon {
+    handle: HICON,
+    /// The standard icon of Windows is only borrowed.
+    ours: bool,
+}
+
+impl Icon {
+    fn load() -> Self {
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
+        if let Some(pixels) = logo_pixels(size) {
+            // The alpha of the pixels decides what shows. The mask has to be there, but isn't used.
+            let mask = vec![0; (size * size) as usize];
+            let side = size as i32;
+            let handle = unsafe { CreateIcon(null_mut(), side, side, 1, 32, mask.as_ptr(), pixels.as_ptr()) };
+            if !handle.is_null() {
+                return Self { handle, ours: true };
+            }
+        }
+        Self { handle: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }, ours: false }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if self.ours {
+            unsafe { DestroyIcon(self.handle) };
+        }
+    }
+}
+
+/// The logo as a square of blue, green, red and alpha bytes.
+fn logo_pixels(size: u32) -> Option<Vec<u8>> {
+    let logo = image::load_from_memory(include_bytes!("../assets/logo.png")).ok()?;
+    let mut pixels = logo.resize_exact(size, size, image::imageops::FilterType::Lanczos3).into_rgba8().into_raw();
+    pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    Some(pixels)
+}
+
+/// Everything the window needs to answer a message. `on_message` can be entered again while it is
+/// still busy, so nothing in here is ever borrowed for writing.
+struct Host {
+    wanted: Arc<Mutex<Wanted>>,
+    tell: Box<dyn Fn(Pick)>,
+    /// Made when it is first needed.
+    icon: OnceCell<Icon>,
+    /// Sent to every window when the taskbar starts, which has then forgotten all icons.
+    taskbar_created: u32,
+}
+
+thread_local! {
+    /// Each tray has a thread to itself, so this is the one of the window being called.
+    static HOST: OnceCell<Host> = const { OnceCell::new() };
+}
+
+impl Host {
+    fn notify(&self, how: u32, window: HWND, set: impl FnOnce(&mut NOTIFYICONDATAW)) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: window,
+            uID: ICON_ID,
+            ..Default::default()
+        };
+        set(&mut data);
+        unsafe { Shell_NotifyIconW(how, &data) != 0 }
+    }
+
+    /// Makes the icon match what is wanted now.
+    fn apply(&self, window: HWND) {
+        let tip = {
+            let wanted = lock(&self.wanted);
+            wanted.look.icon.clone().filter(|_| wanted.in_use())
+        };
+        let Some(tip) = tip else {
+            self.notify(NIM_DELETE, window, |_| {});
+            return;
+        };
+        let icon = self.icon.get_or_init(Icon::load).handle;
+        let there = [NIM_MODIFY, NIM_ADD].into_iter().any(|how| {
+            self.notify(how, window, |d| {
+                d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                d.uCallbackMessage = WM_ICON;
+                d.hIcon = icon;
+                fill(&mut d.szTip, &tip);
+            })
+        });
+        if !there {
+            // No taskbar yet. It says so when it comes, and a balloon waits until then.
+            return;
+        }
+        let balloon = lock(&self.wanted).balloon.take();
+        if let Some([title, body]) = balloon {
+            self.notify(NIM_MODIFY, window, |d| {
+                d.uFlags = NIF_INFO;
+                d.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+                fill(&mut d.szInfoTitle, &title);
+                fill(&mut d.szInfo, &body);
+            });
+        }
+    }
+
+    fn open_menu(&self, window: HWND) {
+        let rows = {
+            let wanted = lock(&self.wanted);
+            if wanted.quit {
+                return;
+            }
+            wanted.look.menu.rows()
+        };
+        let number = unsafe {
+            let menu = CreatePopupMenu();
+            for (i, row) in rows.iter().enumerate() {
+                let (flags, text) = match row {
+                    Row::Line => (MF_SEPARATOR, ""),
+                    Row::Note(text) => (MF_GRAYED, text.as_str()),
+                    Row::Choice { text, ticked, .. } => (if *ticked { MF_CHECKED } else { MF_STRING }, *text),
+                };
+                AppendMenuW(menu, flags, i + 1, wide_nul(text).as_ptr());
+            }
+            let mut at = POINT::default();
+            GetCursorPos(&mut at);
+            // Both needed by Windows: without the first the menu stays open when the user clicks
+            // elsewhere, without the last the next one may close at once.
+            SetForegroundWindow(window);
+            let number = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, window, null());
+            PostMessageW(window, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            number
+        };
+        if let Some(pick) = picked(&rows, number) {
+            (self.tell)(pick);
+        }
+    }
+
+    /// The answer to one message, or nothing when Windows should deal with it.
+    fn answer(&self, window: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_SHOW_YOURSELF => {
+                let yes = lock(&self.wanted).in_use();
+                if yes {
+                    (self.tell)(Pick::Show);
+                }
+                return Some(LRESULT::from(yes));
+            }
+            WM_ICON => match lparam as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => (self.tell)(Pick::Show),
+                WM_RBUTTONUP | WM_CONTEXTMENU => self.open_menu(window),
+                _ => {}
+            },
+            WM_APPLY => self.apply(window),
+            WM_CLOSE => unsafe {
+                // An open menu has a message loop of its own, which has to end first.
+                EndMenu();
+                DestroyWindow(window);
+            },
+            WM_DESTROY => {
+                lock(&self.wanted).window = None;
+                self.notify(NIM_DELETE, window, |_| {});
+                unsafe { PostQuitMessage(0) };
+            }
+            _ if msg == self.taskbar_created => self.apply(window),
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+unsafe extern "system" fn on_message(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    HOST.with(|host| host.get().and_then(|h| h.answer(window, msg, lparam)))
+        .unwrap_or_else(|| unsafe { DefWindowProcW(window, msg, wparam, lparam) })
+}
+
+fn run(wanted: Arc<Mutex<Wanted>>, tell: Box<dyn Fn(Pick)>) {
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide_nul("TaskbarCreated").as_ptr()) };
+    HOST.with(|host| {
+        let host = host.get_or_init(|| Host { wanted, tell, icon: OnceCell::new(), taskbar_created });
+        unsafe {
+            let (module, class) = (GetModuleHandleW(null()), wide_nul(WINDOW_CLASS));
+            // Fails when an earlier tray of this process did it already, which is just as good.
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(on_message),
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            });
+            // An ordinary window that is never shown: a message-only one can't be found by a second
+            // start and doesn't hear about the taskbar.
+            let title = wide_nul(WINDOW_TITLE);
+            let window = CreateWindowExW(
+                0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), module, null(),
+            );
+            if window.is_null() {
+                return;
+            }
+            // In one step, so that `shutdown` either finds the window or has left word here.
+            let quit = {
+                let mut wanted = lock(&host.wanted);
+                wanted.window = Some(window as isize);
+                wanted.quit
+            };
+            if quit {
+                DestroyWindow(window);
+            } else {
+                host.apply(window);
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- a second start
+
+/// The hidden windows of all copies running for this user.
+fn running_copies() -> Vec<HWND> {
+    let (class, title) = (wide_nul(WINDOW_CLASS), wide_nul(WINDOW_TITLE));
+    let (mut found, mut last) = (Vec::new(), null_mut());
+    // The order can change while looking, so the end might never come.
+    for _ in 0..64 {
+        let next = unsafe { FindWindowExW(null_mut(), last, class.as_ptr(), title.as_ptr()) };
+        if !next.is_null() && !found.contains(&next) {
+            found.push(next);
+        }
+        // Nothing comes after a window that closed in the meantime. Then it begins again at the top.
+        if next.is_null() && (last.is_null() || unsafe { IsWindow(last) } != 0) {
             break;
         }
-        out.push(ch);
-        u16_len += units;
+        last = next;
     }
-    out
+    found
 }
 
-pub fn should_start_in_tray(args: &[String], tray_enabled: bool) -> bool {
-    tray_enabled
-        && args.iter().skip(1).any(|a| {
-            matches!(
-                a.trim().to_ascii_lowercase().as_str(),
-                "--tray" | "--minimized" | "--start-minimized"
-            )
-        })
-}
-
-pub fn build_startup_command(exe_path: &Path, start_minimized: bool) -> String {
-    if start_minimized {
-        format!("\"{}\" --tray", exe_path.display())
-    } else {
-        format!("\"{}\"", exe_path.display())
-    }
-}
-
-pub fn parse_startup_command(cmd: &str) -> Option<(String, bool)> {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (exe, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
-        let end = after_quote.find('"')?;
-        (&after_quote[..end], &after_quote[end + 1..])
-    } else {
-        match trimmed.find(char::is_whitespace) {
-            Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
-            None => (trimmed, ""),
-        }
+fn agrees_to_show(window: HWND) -> bool {
+    let mut answer = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(window, WM_SHOW_YOURSELF, 0, 0, SMTO_ABORTIFHUNG, ANSWER_MS, &mut answer)
     };
-    if exe.is_empty() {
-        return None;
-    }
-    let minimized = rest
-        .split_whitespace()
-        .any(|flag| matches!(flag.to_ascii_lowercase().as_str(), "--tray" | "--minimized" | "--start-minimized"));
-    Some((exe.to_string(), minimized))
+    sent != 0 && answer == 1
 }
 
-pub fn is_startup_approved_bytes_enabled(bytes: &[u8]) -> bool {
-    match bytes.first() {
-        Some(&b) => b == 0x02 || b == 0x06,
-        None => true,
+/// Is there another copy, whatever it is doing? Doesn't disturb it.
+pub fn is_already_running() -> bool {
+    !running_copies().is_empty()
+}
+
+/// Brings a running copy to the front. False if there is none that wants to.
+pub fn try_focus_existing_instance() -> bool {
+    // Only the program the user just started may take the foreground, so it has to pass that on.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    running_copies().into_iter().any(agrees_to_show)
+}
+
+/// The first argument is the program itself.
+pub fn should_start_in_tray(args: &[String], tray_enabled: bool) -> bool {
+    let asks = |arg: &String| {
+        ["--tray", "--minimized", "--start-minimized"].iter().any(|flag| arg.trim().eq_ignore_ascii_case(flag))
+    };
+    tray_enabled && args.iter().skip(1).any(asks)
+}
+
+// ---------------------------------------------------------------- start with Windows
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Where Task Manager notes which entries the user switched off.
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const ENTRY: &str = "DXMproject";
+
+fn startup_command(program: &Path, minimized: bool) -> String {
+    format!("\"{}\"{}", program.display(), if minimized { " --tray" } else { "" })
+}
+
+/// A program in quotes, or anything at all without them.
+fn names_a_program(command: &str) -> bool {
+    match command.trim().strip_prefix('"') {
+        Some(rest) => rest.split_once('"').is_some_and(|(program, _)| !program.trim().is_empty()),
+        None => !command.trim().is_empty(),
     }
+}
+
+/// Reads Task Manager's mark. An entry it never touched has none and is on.
+fn is_approved(mark: &[u8]) -> bool {
+    matches!(mark.first(), None | Some(2 | 6))
+}
+
+/// The stored command, if Windows is going to run it.
+fn active_command() -> Option<String> {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let command: String = user.open_subkey_with_flags(RUN_KEY, KEY_READ).ok()?.get_value(ENTRY).ok()?;
+    let mark = user.open_subkey_with_flags(APPROVED_KEY, KEY_READ).and_then(|key| key.get_raw_value(ENTRY));
+    let approved = match mark {
+        Ok(mark) => is_approved(&mark.bytes),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    (approved && names_a_program(&command)).then_some(command)
 }
 
 pub fn is_windows_startup_enabled() -> bool {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_REG_PATH, KEY_READ) else {
-        return false;
-    };
-    let Ok(cmd) = run_key.get_value::<String, _>(STARTUP_VALUE_NAME) else {
-        return false;
-    };
-    if parse_startup_command(&cmd).is_none() {
-        return false;
-    }
-    if let Ok(approved_key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_REG_PATH, KEY_READ) {
-        if let Ok(val) = approved_key.get_raw_value(STARTUP_VALUE_NAME) {
-            return is_startup_approved_bytes_enabled(&val.bytes);
-        }
-    }
-    true
+    !DEMO && active_command().is_some()
 }
 
 pub fn set_windows_startup(enabled: bool, start_minimized: bool) -> Result<(), String> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if DEMO {
+        return Ok(());
+    }
+    let user = RegKey::predef(HKEY_CURRENT_USER);
     if enabled {
-        let exe = env::current_exe()
-            .map_err(|e| format!("Could not determine DXMproject executable path: {e}"))?;
-        let (run_key, _) = hkcu
-            .create_subkey_with_flags(RUN_REG_PATH, KEY_WRITE)
-            .map_err(|e| format!("Could not open Windows Startup registry key: {e}"))?;
-        let cmd = build_startup_command(&exe, start_minimized);
-        run_key
-            .set_value(STARTUP_VALUE_NAME, &cmd)
-            .map_err(|e| format!("Could not write Windows Startup entry: {e}"))?;
-        if let Ok(approved_key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_REG_PATH, KEY_WRITE) {
-            let _ = approved_key.delete_value(STARTUP_VALUE_NAME);
-        }
-    } else {
-        if let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_REG_PATH, KEY_WRITE) {
-            let _ = run_key.delete_value(STARTUP_VALUE_NAME);
-        }
-        if let Ok(approved_key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_REG_PATH, KEY_WRITE) {
-            let _ = approved_key.delete_value(STARTUP_VALUE_NAME);
+        let program = std::env::current_exe().map_err(|e| format!("Couldn't find out where DXMproject is stored: {e}"))?;
+        let (key, _) = user
+            .create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .map_err(|e| format!("Couldn't open the list of programs that start with Windows: {e}"))?;
+        key.set_value(ENTRY, &startup_command(&program, start_minimized))
+            .map_err(|e| format!("Couldn't add DXMproject to the programs that start with Windows: {e}"))?;
+    }
+    // Without its old mark, an entry the user once switched off in Task Manager works again.
+    let clear: &[&str] = if enabled { &[APPROVED_KEY] } else { &[RUN_KEY, APPROVED_KEY] };
+    for path in clear {
+        if let Ok(key) = user.open_subkey_with_flags(path, KEY_SET_VALUE) {
+            let _ = key.delete_value(ENTRY);
         }
     }
     Ok(())
 }
 
+/// Repairs the entry after the program was moved or the choice to start hidden has changed.
 pub fn sync_windows_startup_path_if_enabled(start_minimized: bool) {
-    if !is_windows_startup_enabled() {
+    if DEMO {
         return;
     }
-    let Ok(exe) = env::current_exe() else {
-        return;
-    };
-    let expected = build_startup_command(&exe, start_minimized);
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_REG_PATH, KEY_READ) else {
-        return;
-    };
-    let current = run_key.get_value::<String, _>(STARTUP_VALUE_NAME).ok();
-    if current.as_deref() != Some(expected.as_str()) {
+    let (Some(stored), Ok(program)) = (active_command(), std::env::current_exe()) else { return };
+    if stored != startup_command(&program, start_minimized) {
         let _ = set_windows_startup(true, start_minimized);
-    }
-}
-
-/// If another DXMproject instance is already running with Tray Mode active, ask it to
-/// restore & focus its window cleanly instead of opening a duplicate window.
-pub fn try_focus_existing_instance() -> bool {
-    let cls = wide_nul(TRAY_WINDOW_CLASS);
-    let title = wide_nul(TRAY_WINDOW_TITLE);
-    unsafe {
-        let existing = FindWindowW(cls.as_ptr(), title.as_ptr());
-        if existing.is_null() {
-            return false;
-        }
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let mut ack: usize = 0;
-        let sent = SendMessageTimeoutW(
-            existing,
-            WM_APP_RESTORE,
-            0,
-            0,
-            SMTO_ABORTIFHUNG,
-            400,
-            &mut ack,
-        );
-        sent != 0 && ack == 1
-    }
-}
-
-struct TrayRuntime {
-    hwnd_slot: Arc<AtomicIsize>,
-    shared: Arc<Mutex<TrayShared>>,
-    tx: Sender<Msg>,
-    ctx: egui::Context,
-    hicon: HICON,
-    owned_icon: bool,
-    icon_added: bool,
-    taskbar_created_msg: u32,
-}
-
-thread_local! {
-    static TRAY_RUNTIME: RefCell<Option<TrayRuntime>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` on the tray state with the cell left empty. Win32 calls can call straight back into
-/// `tray_wnd_proc`; a borrow held across one of them would panic there and abort the program.
-fn with_runtime<R>(f: impl FnOnce(&mut TrayRuntime) -> R) -> Option<R> {
-    let mut rt = TRAY_RUNTIME.with(|cell| cell.borrow_mut().take())?;
-    let out = f(&mut rt);
-    TRAY_RUNTIME.with(|cell| *cell.borrow_mut() = Some(rt));
-    Some(out)
-}
-
-/// Takes the tray icon down. Safe to call twice.
-unsafe fn close_runtime(hwnd: HWND) {
-    let Some(mut rt) = TRAY_RUNTIME.with(|cell| cell.borrow_mut().take()) else { return };
-    rt.hwnd_slot.store(0, Ordering::Release);
-    unsafe {
-        remove_tray_icon(hwnd, &mut rt.icon_added);
-        if rt.owned_icon && !rt.hicon.is_null() {
-            DestroyIcon(rt.hicon);
-        }
-    }
-}
-
-fn run_tray_loop(
-    hwnd_slot: Arc<AtomicIsize>,
-    shared: Arc<Mutex<TrayShared>>,
-    tx: Sender<Msg>,
-    ctx: egui::Context,
-) {
-    unsafe {
-        let hinstance = GetModuleHandleW(std::ptr::null());
-        let cls_name = wide_nul(TRAY_WINDOW_CLASS);
-        let wnd_title = wide_nul(TRAY_WINDOW_TITLE);
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(tray_wnd_proc),
-            hInstance: hinstance,
-            lpszClassName: cls_name.as_ptr(),
-            ..std::mem::zeroed()
-        };
-        let _ = RegisterClassW(&wc);
-
-        let hwnd = CreateWindowExW(
-            0,
-            cls_name.as_ptr(),
-            wnd_title.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinstance,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-
-        let (hicon, owned_icon) = load_tray_hicon();
-        let taskbar_created_msg = RegisterWindowMessageW(wide_nul("TaskbarCreated").as_ptr());
-        let early_shutdown = shared.lock().map(|g| g.shutdown).unwrap_or(false);
-        if early_shutdown {
-            if owned_icon && !hicon.is_null() {
-                DestroyIcon(hicon);
-            }
-            DestroyWindow(hwnd);
-            return;
-        }
-
-        hwnd_slot.store(hwnd as isize, Ordering::Release);
-        TRAY_RUNTIME.with(|cell| {
-            *cell.borrow_mut() = Some(TrayRuntime {
-                hwnd_slot: Arc::clone(&hwnd_slot),
-                shared,
-                tx,
-                ctx,
-                hicon,
-                owned_icon,
-                icon_added: false,
-                taskbar_created_msg,
-            });
-        });
-
-        apply_tray_sync(hwnd, false);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        close_runtime(hwnd);
-    }
-}
-
-unsafe extern "system" fn tray_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_APP_TRAY => {
-            let mouse_msg = (lparam as u32) & 0xFFFF;
-            match mouse_msg {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    emit_tray_event(TrayEvent::ShowAndFocus);
-                }
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    unsafe { show_context_menu(hwnd); }
-                }
-                _ => {}
-            }
-            0
-        }
-        WM_APP_SYNC => {
-            unsafe { apply_tray_sync(hwnd, true); }
-            0
-        }
-        WM_APP_RESTORE => {
-            let enabled = TRAY_RUNTIME.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .and_then(|rt| rt.shared.lock().ok().map(|g| g.desired.enabled && !g.shutdown))
-                    .unwrap_or(false)
-            });
-            if enabled {
-                emit_tray_event(TrayEvent::ShowAndFocus);
-                1
-            } else {
-                0
-            }
-        }
-        WM_APP_QUIT | WM_CLOSE => {
-            unsafe {
-                close_runtime(hwnd);
-                DestroyWindow(hwnd);
-            }
-            0
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0); }
-            0
-        }
-        other => {
-            let is_taskbar_created = TRAY_RUNTIME.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .is_some_and(|rt| rt.taskbar_created_msg != 0 && rt.taskbar_created_msg == other)
-            });
-            if is_taskbar_created {
-                TRAY_RUNTIME.with(|cell| {
-                    if let Some(rt) = cell.borrow_mut().as_mut() {
-                        rt.icon_added = false;
-                    }
-                });
-                unsafe { apply_tray_sync(hwnd, false); }
-                0
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-        }
-    }
-}
-
-fn emit_tray_event(ev: TrayEvent) {
-    TRAY_RUNTIME.with(|cell| {
-        if let Some(rt) = cell.borrow().as_ref() {
-            let _ = rt.tx.send(Msg::TrayAction(ev));
-            rt.ctx.request_repaint();
-        }
-    });
-}
-
-unsafe fn apply_tray_sync(hwnd: HWND, allow_balloon: bool) {
-    with_runtime(|rt| {
-        let (desired, balloon, shutdown) = match rt.shared.lock() {
-            Ok(mut guard) => (
-                guard.desired.clone(),
-                if allow_balloon {
-                    guard.pending_balloon.take()
-                } else {
-                    None
-                },
-                guard.shutdown,
-            ),
-            Err(_) => return,
-        };
-        if shutdown || !desired.enabled {
-            unsafe { remove_tray_icon(hwnd, &mut rt.icon_added); }
-            return;
-        }
-        unsafe { upsert_tray_icon(hwnd, rt, &desired.tooltip, balloon); }
-    });
-}
-
-unsafe fn upsert_tray_icon(
-    hwnd: HWND,
-    rt: &mut TrayRuntime,
-    tooltip: &str,
-    balloon: Option<(String, String)>,
-) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_UID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_APP_TRAY,
-        hIcon: rt.hicon,
-        ..Default::default()
-    };
-    copy_wide_fixed(&mut nid.szTip, &clamp_tray_tooltip(tooltip));
-    if let Some((title, body)) = balloon {
-        nid.uFlags |= NIF_INFO;
-        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
-        copy_wide_fixed(&mut nid.szInfoTitle, &title);
-        copy_wide_fixed(&mut nid.szInfo, &body);
-    }
-
-    let action = if rt.icon_added { NIM_MODIFY } else { NIM_ADD };
-    if unsafe { Shell_NotifyIconW(action, &nid) } != 0 {
-        rt.icon_added = true;
-    } else if rt.icon_added {
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
-            rt.icon_added = true;
-        }
-    }
-}
-
-unsafe fn remove_tray_icon(hwnd: HWND, icon_added: &mut bool) {
-    if !*icon_added {
-        return;
-    }
-    let nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_UID,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-    *icon_added = false;
-}
-
-unsafe fn show_context_menu(hwnd: HWND) {
-    let desired = TRAY_RUNTIME.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|rt| rt.shared.lock().ok().map(|g| g.desired.clone()))
-    });
-    let Some(state) = desired else {
-        return;
-    };
-
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-
-        if state.window_visible {
-            AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW, wide_nul("Focus DXMproject").as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_HIDE_WINDOW, wide_nul("Minimize to Tray").as_ptr());
-        } else {
-            AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW, wide_nul("Open DXMproject").as_ptr());
-        }
-
-        let status_label = if state.status_line.trim().is_empty() {
-            "Status: Idle".to_string()
-        } else {
-            state.status_line.clone()
-        };
-        AppendMenuW(menu, MF_GRAYED, 0, wide_nul(&status_label).as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-
-        let rpc_flag = if state.discord_rpc_enabled {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        };
-        AppendMenuW(
-            menu,
-            rpc_flag,
-            CMD_TOGGLE_DISCORD_RPC,
-            wide_nul("Discord Rich Presence").as_ptr(),
-        );
-        AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, wide_nul("Settings").as_ptr());
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_CHECK_UPDATES,
-            wide_nul("Check for Updates").as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, CMD_QUIT_APP, wide_nul("Quit DXMproject").as_ptr());
-
-        let mut pt = POINT { x: 0, y: 0 };
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            std::ptr::null(),
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-        let _ = DestroyMenu(menu);
-
-        if chosen > 0 {
-            match chosen as usize {
-                CMD_SHOW_WINDOW => emit_tray_event(TrayEvent::ShowAndFocus),
-                CMD_HIDE_WINDOW => emit_tray_event(TrayEvent::HideToTray),
-                CMD_OPEN_SETTINGS => emit_tray_event(TrayEvent::OpenSettings),
-                CMD_TOGGLE_DISCORD_RPC => emit_tray_event(TrayEvent::ToggleDiscordRpc),
-                CMD_CHECK_UPDATES => emit_tray_event(TrayEvent::CheckUpdates),
-                CMD_QUIT_APP => emit_tray_event(TrayEvent::QuitApp),
-                _ => {}
-            }
-        }
-    }
-}
-
-unsafe fn load_tray_hicon() -> (HICON, bool) {
-    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
-    if let Ok(img) = image::load_from_memory(include_bytes!("../assets/logo.png")) {
-        let resized = img
-            .resize_exact(size, size, image::imageops::FilterType::Triangle)
-            .to_rgba8();
-        let mut bgra = Vec::with_capacity((size * size * 4) as usize);
-        for px in resized.pixels() {
-            bgra.push(px[2]);
-            bgra.push(px[1]);
-            bgra.push(px[0]);
-            bgra.push(px[3]);
-        }
-        let mask_stride = ((size as usize + 15) / 16) * 2;
-        let mask = vec![0u8; mask_stride * size as usize];
-        unsafe {
-            let color_bmp: HBITMAP =
-                CreateBitmap(size as i32, size as i32, 1, 32, bgra.as_ptr() as *const _);
-            let mask_bmp: HBITMAP =
-                CreateBitmap(size as i32, size as i32, 1, 1, mask.as_ptr() as *const _);
-            if !color_bmp.is_null() && !mask_bmp.is_null() {
-                let info = ICONINFO {
-                    fIcon: 1,
-                    xHotspot: 0,
-                    yHotspot: 0,
-                    hbmMask: mask_bmp,
-                    hbmColor: color_bmp,
-                };
-                let icon = CreateIconIndirect(&info);
-                let _ = DeleteObject(color_bmp as _);
-                let _ = DeleteObject(mask_bmp as _);
-                if !icon.is_null() {
-                    return (icon, true);
-                }
-            } else {
-                if !color_bmp.is_null() {
-                    let _ = DeleteObject(color_bmp as _);
-                }
-                if !mask_bmp.is_null() {
-                    let _ = DeleteObject(mask_bmp as _);
-                }
-            }
-        }
-    }
-    let fallback = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-    (fallback, false)
-}
-
-pub fn wide_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn copy_wide_fixed<const N: usize>(buf: &mut [u16; N], s: &str) {
-    buf.fill(0);
-    if N == 0 {
-        return;
-    }
-    for (idx, code) in s.encode_utf16().take(N - 1).enumerate() {
-        buf[idx] = code;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::{Duration, Instant};
+
     use super::*;
 
-    #[test]
-    fn builds_and_parses_windows_startup_command() {
-        let p = Path::new(r"C:\Program Files\DXMproject\dxmproject.exe");
-        let cmd_tray = build_startup_command(p, true);
-        assert_eq!(
-            cmd_tray,
-            r#""C:\Program Files\DXMproject\dxmproject.exe" --tray"#
-        );
-        assert_eq!(
-            parse_startup_command(&cmd_tray),
-            Some((r"C:\Program Files\DXMproject\dxmproject.exe".to_string(), true))
-        );
+    fn open() -> Menu {
+        Menu { window: true, line: "Idle".into(), discord: true, studio: false }
+    }
 
-        let cmd_normal = build_startup_command(p, false);
-        assert_eq!(cmd_normal, r#""C:\Program Files\DXMproject\dxmproject.exe""#);
+    fn icon(hover: &str) -> Look {
+        Look { icon: Some(hover.into()), menu: open() }
+    }
+
+    fn no_icon() -> Look {
+        Look { icon: None, menu: open() }
+    }
+
+    #[test]
+    fn text_for_windows_ends_with_a_zero() {
+        assert_eq!(wide_nul("Ab"), [0x41, 0x62, 0]);
+        assert_eq!(wide_nul(""), [0]);
+        assert_eq!(wide_nul("\u{1F600}"), [0xD83D, 0xDE00, 0]);
+    }
+
+    #[test]
+    fn the_tooltip_fits_and_is_never_empty() {
+        let a = |n| "a".repeat(n);
+        assert_eq!(clamp_tooltip("  "), "DXMproject");
+        assert_eq!(clamp_tooltip(" hi "), "hi");
+        assert_eq!(clamp_tooltip(&a(200)), a(127));
+        assert_eq!(clamp_tooltip(&(a(126) + "\u{1F600}")), a(126));
+        assert_eq!(clamp_tooltip(&(a(125) + "\u{1F600}")), a(125) + "\u{1F600}");
+    }
+
+    #[test]
+    fn balloon_texts_are_cut_to_the_room_there_is() {
+        let mut title = [7; 64];
+        fill(&mut title, &"ก".repeat(100));
+        assert!(title[..63].iter().all(|u| *u == 0x0E01) && title[63] == 0);
+        fill(&mut title, "Hi");
+        assert!(title[2..].iter().all(|u| *u == 0), "nothing is left of the longer text");
+    }
+
+    /// The menu as one line per row: `-` a line, `()` grey, `[x]` ticked.
+    fn texts(menu: &Menu) -> Vec<String> {
+        let show = |row| match row {
+            Row::Line => "-".to_owned(),
+            Row::Note(text) => format!("({text})"),
+            Row::Choice { text, ticked, pick } => format!("{}{text} {pick:?}", if ticked { "[x] " } else { "" }),
+        };
+        menu.rows().into_iter().map(show).collect()
+    }
+
+    #[test]
+    fn the_menu_follows_the_state() {
         assert_eq!(
-            parse_startup_command(&cmd_normal),
-            Some((r"C:\Program Files\DXMproject\dxmproject.exe".to_string(), false))
+            texts(&Menu { studio: true, line: "Playing: Crossroads".into(), ..open() }),
+            [
+                "Focus DXMproject Show",
+                "Minimize to Tray Hide",
+                "(Playing: Crossroads)",
+                "-",
+                "Open Roblox Studio Studio",
+                "[x] Discord Rich Presence Discord",
+                "Settings Settings",
+                "Check for Updates Updates",
+                "-",
+                "Quit DXMproject Quit",
+            ]
+        );
+        assert_eq!(
+            texts(&Menu { line: " ".into(), ..Menu::default() }),
+            [
+                "Open DXMproject Show",
+                "(Status: Idle)",
+                "-",
+                "Discord Rich Presence Discord",
+                "Settings Settings",
+                "Check for Updates Updates",
+                "-",
+                "Quit DXMproject Quit",
+            ]
         );
     }
 
     #[test]
-    fn detects_start_in_tray_cli_flag() {
-        let args = vec!["dxmproject.exe".to_string(), "--tray".to_string()];
-        assert!(should_start_in_tray(&args, true));
-        assert!(!should_start_in_tray(&args, false));
-
-        let args_normal = vec!["dxmproject.exe".to_string()];
-        assert!(!should_start_in_tray(&args_normal, true));
-
-        let args_min = vec!["dxmproject.exe".to_string(), "--start-minimized".to_string()];
-        assert!(should_start_in_tray(&args_min, true));
+    fn names_of_games_cannot_upset_the_menu() {
+        let note = |text: &str| texts(&Menu { line: text.into(), ..open() })[2].clone();
+        assert_eq!(note("Tom & Jerry"), "(Tom && Jerry)");
+        assert_eq!(note("Playing:\tA\nB"), "(Playing: A B)");
     }
 
     #[test]
-    fn checks_startup_approved_enabled_byte() {
-        assert!(is_startup_approved_bytes_enabled(&[0x02, 0, 0, 0]));
-        assert!(is_startup_approved_bytes_enabled(&[0x06, 0, 0, 0]));
-        assert!(!is_startup_approved_bytes_enabled(&[0x03, 0, 0, 0]));
-        assert!(!is_startup_approved_bytes_enabled(&[0x01, 0, 0, 0]));
-        assert!(is_startup_approved_bytes_enabled(&[]));
-    }
-
-    /// Closing the window calls back into its own procedure; that used to abort the whole program
-    /// on exit, before the remaining clean-up had run.
-    #[test]
-    fn tray_thread_shuts_down_without_aborting() {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let off = TrayState { enabled: false, ..Default::default() };
-        let tray = TrayController::new(off, tx, eframe::egui::Context::default());
-        let start = std::time::Instant::now();
-        while tray.hwnd.load(Ordering::Acquire) == 0 && start.elapsed().as_secs() < 5 {
-            std::thread::yield_now();
+    fn the_number_of_a_row_says_what_was_picked() {
+        let rows = open().rows();
+        assert_eq!(picked(&rows, 1), Some(Pick::Show));
+        assert_eq!(picked(&rows, rows.len() as i32), Some(Pick::Quit));
+        for nothing in [-1, 0, 3, 4, 99] {
+            assert_eq!(picked(&rows, nothing), None, "{nothing}");
         }
-        assert_ne!(tray.hwnd.load(Ordering::Acquire), 0, "tray window was not created");
-        tray.shutdown();
-        assert_eq!(tray.hwnd.load(Ordering::Acquire), 0);
     }
 
     #[test]
-    fn clamps_tray_tooltip_length_cleanly() {
-        assert_eq!(clamp_tray_tooltip("  "), "DXMproject");
-        let long = "a".repeat(200);
-        let clamped = clamp_tray_tooltip(&long);
-        assert_eq!(clamped.encode_utf16().count(), 127);
+    fn the_icon_is_only_touched_when_it_changes() {
+        let mut w = Wanted::new(icon(" a "));
+        assert!(!w.update(icon("a")), "the same after cutting");
+        assert!(!w.update(Look { menu: Menu::default(), ..icon("a") }), "menu only");
+        assert!(!w.look.menu.window, "but it is remembered");
+        assert!(w.update(icon("b")));
+        assert!(w.update(no_icon()));
+        w.quit = true;
+        assert!(!w.update(icon("b")));
+        assert_eq!(w.look.icon, None, "nothing changes after the end");
+    }
+
+    #[test]
+    fn balloons_need_a_tray_and_the_latest_wins() {
+        let mut w = Wanted::new(no_icon());
+        assert!(!w.ask_balloon("a", "1"));
+        assert_eq!(w.balloon, None);
+        w.update(icon("a"));
+        assert!(w.ask_balloon("a", "1") && w.ask_balloon("b", "2"));
+        assert_eq!(w.balloon, Some(["b".to_owned(), "2".to_owned()]));
+        w.update(no_icon());
+        assert_eq!(w.balloon, None, "switched off before it was shown");
+        w.update(icon("a"));
+        w.quit = true;
+        assert!(!w.ask_balloon("c", "3") && !w.in_use());
+    }
+
+    #[test]
+    fn the_logo_becomes_a_small_see_through_picture() {
+        for size in [16, 20, 64] {
+            let pixels = logo_pixels(size).unwrap();
+            assert_eq!(pixels.len() as u32, size * size * 4);
+            let alpha = |x: u32, y: u32| pixels[((y * size + x) * 4 + 3) as usize];
+            assert!(alpha(0, 0) < 128, "round corners");
+            assert_eq!(alpha(size / 2, size / 2), 255);
+        }
+        // The frame at the bottom is blue, and blue comes first.
+        let pixels = logo_pixels(64).unwrap();
+        let bottom = &pixels[(63 * 64 + 32) * 4..][..4];
+        assert!(bottom[0] > bottom[2], "{bottom:?}");
+    }
+
+    /// Without an icon, so nothing appears on the desktop of whoever runs the tests.
+    fn hidden_tray() -> (Tray, Receiver<Pick>, HWND) {
+        let (tray, rx) = started();
+        let start = Instant::now();
+        loop {
+            let window = lock(&tray.wanted).window;
+            if let Some(window) = window {
+                return (tray, rx, window as HWND);
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no window");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Also in the demo, which has none of its own.
+    fn started() -> (Tray, Receiver<Pick>) {
+        let (tx, rx) = channel();
+        let tray = Tray { wanted: Arc::new(Mutex::new(Wanted::new(no_icon()))), thread: Mutex::default() };
+        tray.start(move |pick| _ = tx.send(pick));
+        (tray, rx)
+    }
+
+    #[test]
+    fn the_window_answers_while_the_icon_is_off() {
+        let (tray, rx, window) = hidden_tray();
+        assert!(running_copies().contains(&window), "a second start finds it");
+        assert!(!agrees_to_show(window));
+        for mouse in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            unsafe { SendMessageW(window, WM_ICON, 1, mouse as LPARAM) };
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Pick::Show], "only for the click");
+
+        tray.shutdown();
+        assert_eq!(lock(&tray.wanted).window, None);
+        assert!(!running_copies().contains(&window));
+        tray.shutdown();
+        tray.show(icon("a"));
+        tray.show_balloon("a", "b");
+        assert_eq!(lock(&tray.wanted).look.icon, None);
+        assert!(rx.recv().is_err(), "the thread is gone");
+    }
+
+    #[test]
+    fn closing_the_window_from_outside_ends_the_thread() {
+        let (tray, rx, window) = hidden_tray();
+        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
+        tray.shutdown();
+        assert!(lock(&tray.thread).is_none());
+    }
+
+    #[test]
+    fn ending_right_after_the_start_never_hangs() {
+        let (done, finished) = channel();
+        thread::spawn(move || {
+            for round in 0..300 {
+                let (tray, _rx) = started();
+                // Comes before, during and after the window is made.
+                thread::sleep(Duration::from_micros(round % 30 * 20));
+                tray.shutdown();
+            }
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(60)).expect("a shutdown hangs");
+    }
+
+    #[test]
+    fn only_a_flag_after_the_program_starts_in_the_tray() {
+        let hidden = |args: &[&str], on| should_start_in_tray(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), on);
+        assert!(hidden(&["dxmproject.exe", "--tray"], true));
+        assert!(!hidden(&["dxmproject.exe", "--tray"], false));
+        assert!(!hidden(&["dxmproject.exe"], true));
+        assert!(hidden(&["dxmproject.exe", "--minimized"], true));
+        assert!(hidden(&["dxmproject.exe", "--start-minimized"], true));
+        assert!(hidden(&["dxmproject.exe", "--renderer=gl", " --TRAY "], true));
+        assert!(!hidden(&["--tray"], true));
+        assert!(!hidden(&[], true));
+    }
+
+    #[test]
+    fn the_startup_command_is_written_in_quotes() {
+        let path = Path::new(r"C:\Program Files\DXMproject\dxmproject.exe");
+        assert_eq!(startup_command(path, true), r#""C:\Program Files\DXMproject\dxmproject.exe" --tray"#);
+        assert_eq!(startup_command(path, false), r#""C:\Program Files\DXMproject\dxmproject.exe""#);
+    }
+
+    #[test]
+    fn a_startup_command_needs_a_program() {
+        for good in [
+            r#""C:\Program Files\DXMproject\dxmproject.exe" --tray"#,
+            r#""C:\Program Files\DXMproject\dxmproject.exe""#,
+            r"C:\Apps\dxmproject.exe --MINIMIZED",
+            r"C:\Apps\dxmproject.exe",
+            r#""C:\Apps\dxmproject.exe" --renderer=gl --start-minimized"#,
+            r"C:\Program Files\x.exe --tray",
+        ] {
+            assert!(names_a_program(good), "{good}");
+        }
+        for bad in ["", "   ", r#""""#, r#""  " --tray"#, r#""C:\Apps\x.exe"#] {
+            assert!(!names_a_program(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn task_manager_can_switch_the_entry_off() {
+        for (mark, on) in [(&[2, 0, 0, 0][..], true), (&[6, 0, 0, 0], true), (&[3, 0, 0, 0], false), (&[1, 0, 0, 0], false), (&[], true)] {
+            assert_eq!(is_approved(mark), on, "{mark:?}");
+        }
     }
 }

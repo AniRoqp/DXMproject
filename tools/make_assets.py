@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2027 AniRoqp
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 """Rebuilds assets/logo.png, assets/icon.ico and assets/icons.png.
 
     pip install resvg_py pillow
@@ -104,6 +107,7 @@ ICONS = {
     "Grip": '<circle class="f" cx="9" cy="6" r="1.7"/><circle class="f" cx="15" cy="6" r="1.7"/><circle class="f" cx="9" cy="12" r="1.7"/><circle class="f" cx="15" cy="12" r="1.7"/><circle class="f" cx="9" cy="18" r="1.7"/><circle class="f" cx="15" cy="18" r="1.7"/>',
     "Globe": '<circle class="s" cx="12" cy="12" r="8.4"/><path class="s b" d="M3.800 12h16.400M12 3.600c2.600 2.400 3.800 5.200 3.800 8.400s-1.200 6-3.800 8.400c-2.600-2.400-3.800-5.200-3.800-8.400s1.200-6 3.800-8.400z"/>',
     "Bolt": '<path class="f r" d="M13.400 3 5.600 13.400h5.200L10 21l8.400-10.800h-5.600z"/>',
+    "Bag": '<mask id="m"><rect width="24" height="24" fill="#fff"/><path d="M8.300 10.300v.5a3.700 3.700 0 0 0 7.400 0v-.5" fill="none" stroke="#000" stroke-width="2.100" stroke-linecap="round"/></mask><path class="f r" mask="url(#m)" d="M6.400 5.600h11.200c.8 0 1.400.5 1.500 1.300l1.400 11.300a2.200 2.200 0 0 1-2.200 2.500H5.700a2.200 2.200 0 0 1-2.200-2.500L4.900 6.900c.1-.8.700-1.300 1.500-1.300z"/>',
 }
 CELL, COLS = 64, 8
 STYLE = (

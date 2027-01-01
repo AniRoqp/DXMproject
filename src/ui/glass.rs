@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! The look of aniroqp.pages.dev in egui: a wave wallpaper with sheets of lit glass on top.
 //!
 //! The sheets are small gradient textures stretched over rounded rectangles, so a card costs the
@@ -7,11 +10,11 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, pos2, vec2, Color32, ColorImage, CornerRadius, Mesh, Rect, Shape, Stroke, StrokeKind,
-    TextureHandle, TextureId, TextureOptions,
+    TextureHandle, TextureId, TextureOptions, Ui,
 };
 use eframe::epaint::RectShape;
 
-use crate::theme::{pal, Palette};
+use crate::theme::{pal, Edged, Palette};
 
 pub struct Skin {
     pub icons: TextureHandle,
@@ -46,6 +49,10 @@ impl SkinPixels {
     }
 }
 
+/// Light along the top, then deep enough for small white text, also while the pointer is on it.
+const PRIMARY: [(f32, [f32; 4]); 3] =
+    [(0.0, [47.0, 151.0, 255.0, 1.0]), (0.3, [9.0, 116.0, 228.0, 1.0]), (1.0, [8.0, 114.0, 231.0, 1.0])];
+
 fn skin_id() -> egui::Id {
     egui::Id::NULL.with("dxm_skin")
 }
@@ -67,7 +74,7 @@ pub fn install(ctx: &egui::Context, px: SkinPixels) {
         ),
         primary: put(
             "primary",
-            gradient(180.0, &[(0.0, [47.0, 151.0, 255.0, 1.0]), (1.0, [8.0, 116.0, 234.0, 1.0])], [0.0; 4]),
+            gradient(180.0, &PRIMARY, [0.0; 4]),
         ),
         tile: put(
             "glass_tile",
@@ -140,14 +147,22 @@ fn rim(out: &mut Vec<Shape>, rect: Rect, radius: u8, rim: u8, top: u8) {
 pub struct Card {
     pub margin: egui::Margin,
     /// Set when the user picked their own colours for this kind of card.
-    pub flat: Option<(Color32, Color32)>,
+    pub flat: Option<Edged>,
 }
 
 impl Card {
+    /// Like `show`, taking all the room there is from side to side.
+    pub fn wide<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+        self.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+    }
+
     pub fn show<R>(
         self,
-        ui: &mut egui::Ui,
-        add: impl FnOnce(&mut egui::Ui) -> R,
+        ui: &mut Ui,
+        add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<R> {
         let p = pal(ui);
         let back = ui.painter().add(Shape::Noop);
@@ -155,33 +170,24 @@ impl Card {
         let rect = out.response.rect;
         if ui.is_rect_visible(rect) {
             let shape = match self.flat {
-                Some((fill, line)) => RectShape::new(
-                    rect,
-                    CornerRadius::same(p.corner_radius),
-                    fill,
-                    Stroke::new(1.0, line),
-                    StrokeKind::Inside,
-                )
-                .into(),
-                None => card_shape(ui.ctx(), &p, rect, p.corner_radius),
+                Some(colors) => flat_shape(colors, rect, p.radius),
+                None => card_shape(ui.ctx(), &p, rect, p.radius),
             };
             ui.painter().set(back, shape);
-            crate::theme::paint_glass_sheen(ui.painter(), rect, p.corner_radius, p);
+            crate::theme::paint_glass_sheen(ui.painter(), rect, p.radius, p);
         }
         out
     }
 }
 
+fn flat_shape(colors: Edged, rect: Rect, radius: u8) -> Shape {
+    let line = Stroke::new(1.0, colors.line);
+    RectShape::new(rect, CornerRadius::same(radius), colors.fill, line, StrokeKind::Inside).into()
+}
+
 pub fn card_shape(ctx: &egui::Context, p: &Palette, rect: Rect, radius: u8) -> Shape {
-    if !p.liquid {
-        return RectShape::new(
-            rect,
-            CornerRadius::same(radius),
-            p.card_bg,
-            Stroke::new(1.0, p.border),
-            StrokeKind::Inside,
-        )
-        .into();
+    if !p.is_glass() {
+        return flat_shape(p.card, rect, radius);
     }
     let mut out = vec![sheet(rect, radius, skin(ctx).card.id(), Color32::WHITE)];
     rim(&mut out, rect, radius, 18, 62);
@@ -190,15 +196,8 @@ pub fn card_shape(ctx: &egui::Context, p: &Palette, rect: Rect, radius: u8) -> S
 
 /// The floating bars: navigation, search, toasts.
 pub fn bar_shape(ctx: &egui::Context, p: &Palette, rect: Rect, radius: u8) -> Shape {
-    if !p.liquid {
-        return RectShape::new(
-            rect,
-            CornerRadius::same(radius),
-            p.window_bg,
-            Stroke::new(1.0, p.border),
-            StrokeKind::Inside,
-        )
-        .into();
+    if !p.is_glass() {
+        return flat_shape(Edged { fill: p.popup, ..p.card }, rect, radius);
     }
     let mut out = vec![sheet(rect, radius, skin(ctx).bar.id(), Color32::WHITE)];
     rim(&mut out, rect, radius, 26, 92);
@@ -290,10 +289,19 @@ mod tests {
     }
 
     #[test]
+    fn white_text_can_be_read_on_primary_buttons() {
+        let g = gradient(180.0, &PRIMARY, [0.0; 4]);
+        for row in 64 * 3 / 10..=64 * 7 / 10 {
+            let [r, g, b, _] = g.pixels[row * 64].to_array();
+            assert!(crate::theme::contrast([255; 3], [r, g, b]) >= 4.5, "row {row}: {r} {g} {b}");
+        }
+    }
+
+    #[test]
     fn embedded_art_decodes_and_the_atlas_matches_the_enum() {
         let px = SkinPixels::decode();
-        assert_eq!(px.icons.size, [512, 384]);
+        assert_eq!(px.icons.size, [512, 448]);
         assert_eq!(px.wall.size, [1600, 1000]);
-        assert_eq!(crate::ui::icons::Icon::GitHub as usize, 36);
+        assert_eq!(crate::ui::icons::Icon::Bag as usize, 48);
     }
 }

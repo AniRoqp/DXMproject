@@ -1,61 +1,63 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Where Roblox's servers are, how far away that is from this PC, and which one to join.
 //!
 //! Roblox doesn't say how good your own connection to a server will be. What can be known for
 //! certain is which data centre a server runs in, and how long this PC takes to reach that data
 //! centre. Both are measured or asked for here; nothing is guessed from a map.
 //!
-//! The data centre numbers come from RoSeal (<https://github.com/RoSeal-Extension/Data>),
-//! GPL-3.0 like this program.
+//! The cities come from the names Roblox gives its own machines, such as `sin4-128-116-50-3`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::api::{par_map, post_csrf_as};
-use crate::types::ServerItem;
+use crate::api::{par_map, Call};
+use crate::types::Server;
 
 pub struct Site {
     pub city: &'static str,
     pub country: &'static str,
     /// A machine in the same data centre that answers; the game servers themselves do not.
     host: &'static str,
-    centers: &'static [u32],
     /// Third number of its 128.116.x.y addresses, as named by Roblox's own hosts.
     nets: &'static [u8],
 }
 
-const fn site(city: &'static str, country: &'static str, host: &'static str, nets: &'static [u8], centers: &'static [u32]) -> Site {
-    Site { city, country, host, centers, nets }
+const fn site(city: &'static str, country: &'static str, host: &'static str, nets: &'static [u8]) -> Site {
+    Site { city, country, host, nets }
 }
 
 #[rustfmt::skip]
 pub static SITES: [Site; 22] = [
-    site("Singapore", "SG", "sin4-128-116-50-3", &[46, 50, 54, 97], &[295, 372, 416, 417, 430, 440, 441, 455, 456, 462, 465, 513, 514, 515, 516, 517, 25527, 25528, 25529, 25817, 25931, 25939, 26030, 26032, 26033, 26034, 26035, 26036, 26037, 26125]),
-    site("Tokyo", "JP", "nrt2-128-116-120-3", &[55, 120], &[337, 377, 425, 25506, 25507, 25508, 25509, 25510, 25543, 25544, 25545, 25546, 26127]),
-    site("Osaka", "JP", "lms-aws-ap-northeast-3", &[], &[25825, 25826, 25827, 25828, 25829, 25830, 25832, 25833, 25834, 25835, 25837, 25838, 25839, 25840, 25841, 25842, 25843, 25844, 25845, 25846, 25850, 26129]),
-    site("Mumbai", "IN", "bom2-128-116-47-3", &[47, 104], &[359, 518, 519, 520, 521, 522, 533, 534, 25535, 25536, 25537, 25813, 26123]),
-    site("Sydney", "AU", "syd1-128-116-51-3", &[51], &[369, 450, 471, 25798, 25804]),
-    site("Frankfurt", "DE", "fra2-128-116-5-3", &[5, 44], &[352, 378, 457, 458, 512, 25492, 25494, 25495, 25496, 25497, 25502, 25538, 25853, 26097]),
-    site("London", "GB", "lhr4-128-116-31-3", &[31], &[302, 449]),
-    site("Paris", "FR", "cdg2-128-116-13-3", &[13], &[437, 448, 26059, 26060, 26061, 26062, 26063, 26064]),
-    site("Amsterdam", "NL", "ams2-128-116-21-3", &[21], &[388, 524]),
-    site("Dublin", "IE", "", &[], &[25775, 25776, 25777, 25778, 25779, 25781, 25782, 25783, 25784, 26095]),
-    site("Ashburn", "US", "iad4-128-116-102-3", &[53, 56, 102], &[299, 363, 366, 386, 390, 401, 418, 426, 427, 428, 438, 439, 442, 473, 474, 475, 476, 477, 478, 479, 480, 481, 482, 485, 486, 488, 489, 491, 503, 504, 505, 506, 507, 508, 509, 510, 511, 523, 525, 526, 527, 528, 530, 531, 532, 535, 536, 537, 25512, 25513, 25514, 25515, 25516, 25862, 26040, 26041, 26057, 26142]),
-    site("New York", "US", "lga4-128-116-30-3", &[30, 32], &[387]),
-    site("Miami", "US", "mia4-128-116-45-3", &[45, 127], &[332, 374, 432, 433, 434]),
-    site("Atlanta", "US", "atl4-128-116-2-3", &[2, 22], &[26021]),
-    site("Chicago", "US", "ord2-128-116-48-3", &[48], &[306, 335, 463, 464, 468, 26048, 26049, 26050, 26051, 26052, 26053, 26164]),
-    site("Dallas", "US", "dfw2-128-116-95-3", &[14, 95], &[375, 25851]),
-    site("Columbus", "US", "lms-aws-us-east-2", &[], &[498, 499, 500, 501, 502, 25517, 25518, 25519, 25520, 25521, 26077, 26079]),
-    site("Los Angeles", "US", "lax4-128-116-63-3", &[1, 63, 116], &[365, 370, 380, 383, 397, 403, 404, 405, 412, 413, 414, 415, 429, 435, 436, 447, 490, 26143, 26144, 26149]),
-    site("San Jose", "US", "lms-aws-us-west-1", &[], &[25785, 25787, 25788, 25789, 25790, 25791, 25792, 25793, 25795, 25811, 25818, 25819, 25820, 25821, 25822, 25823, 25861, 26074, 26075, 26083]),
-    site("Seattle", "US", "sea1-128-116-115-3", &[115], &[431, 460, 487, 529, 25808]),
-    site("Boardman", "US", "lms-aws-us-west-2", &[], &[493, 494, 495, 496, 497, 25522, 25523, 25524, 25525, 25526, 25805, 25806]),
-    site("São Paulo", "BR", "gru1-128-116-86-3", &[86], &[25774, 25796, 25799, 25809, 25810]),
+    site("Singapore", "SG", "sin4-128-116-50-3", &[46, 50, 54, 97]),
+    site("Tokyo", "JP", "nrt2-128-116-120-3", &[55, 120]),
+    site("Osaka", "JP", "lms-aws-ap-northeast-3", &[]),
+    site("Mumbai", "IN", "bom2-128-116-47-3", &[47, 104]),
+    site("Sydney", "AU", "syd1-128-116-51-3", &[51]),
+    site("Frankfurt", "DE", "fra2-128-116-5-3", &[5, 44]),
+    site("London", "GB", "lhr4-128-116-31-3", &[31]),
+    site("Paris", "FR", "cdg2-128-116-13-3", &[13]),
+    site("Amsterdam", "NL", "ams2-128-116-21-3", &[21]),
+    site("Dublin", "IE", "", &[]),
+    site("Ashburn", "US", "iad4-128-116-102-3", &[53, 56, 102]),
+    site("New York", "US", "lga4-128-116-30-3", &[30, 32]),
+    site("Miami", "US", "mia4-128-116-45-3", &[45, 127]),
+    site("Atlanta", "US", "atl4-128-116-2-3", &[2, 22]),
+    site("Chicago", "US", "ord2-128-116-48-3", &[48]),
+    site("Dallas", "US", "dfw2-128-116-95-3", &[14, 95]),
+    site("Columbus", "US", "lms-aws-us-east-2", &[]),
+    site("Los Angeles", "US", "lax4-128-116-63-3", &[1, 63, 116]),
+    site("San Jose", "US", "lms-aws-us-west-1", &[]),
+    site("Seattle", "US", "sea1-128-116-115-3", &[115]),
+    site("Boardman", "US", "lms-aws-us-west-2", &[]),
+    site("São Paulo", "BR", "gru1-128-116-86-3", &[86]),
 ];
 
 impl Site {
@@ -64,10 +66,8 @@ impl Site {
     }
 }
 
-pub fn site_of_center(id: u64) -> Option<usize> {
-    let id = u32::try_from(id).ok()?;
-    SITES.iter().position(|s| s.centers.contains(&id))
-}
+/// Roblox's numbers for its data centres, learned from answers that also gave an address.
+static NUMBERS: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
 
 pub fn site_of_address(ip: &str) -> Option<usize> {
     let net = ip.strip_prefix("128.116.")?.split('.').next()?.parse().ok()?;
@@ -154,11 +154,8 @@ pub enum LocateError {
 /// The answer also carries the keys for joining, so it is never written anywhere.
 pub fn locate(place: u64, job: &str, cookie: &str) -> Result<Whereabouts, LocateError> {
     let body = json!({ "placeId": place, "gameId": job, "isTeleport": false, "gameJoinAttemptId": new_id() });
-    let url = "https://gamejoin.roblox.com/v1/join-game-instance";
-    let resp = post_csrf_as(url, body, cookie, "Roblox/WinInet").map_err(|e| match e {
-        (429, _) => LocateError::TooFast,
-        (_, text) => LocateError::Other(text),
-    })?;
+    let call = Call::post("gamejoin", "v1/join-game-instance", body).account(cookie).sent_by("Roblox/WinInet");
+    let resp = call.send().map_err(|e| if e.code == 429 { LocateError::TooFast } else { LocateError::Other(e.text) })?;
     let v: Value = resp.into_json().map_err(|e| LocateError::Other(e.to_string()))?;
     read_whereabouts(&v).ok_or_else(|| LocateError::Other("Roblox did not say where it is.".to_owned()))
 }
@@ -168,7 +165,15 @@ fn read_whereabouts(v: &Value) -> Option<Whereabouts> {
     if script.is_object() {
         let center = script["DataCenterId"].as_u64().filter(|id| *id > 0);
         let address = script["UdmuxEndpoints"][0]["Address"].as_str().or_else(|| script["MachineAddress"].as_str());
-        let known = center.and_then(site_of_center).or_else(|| address.and_then(site_of_address));
+        let mut numbers = NUMBERS.lock().unwrap_or_else(|e| e.into_inner());
+        // The address is where this PC would connect to, so it says more than the number.
+        let known = match (address.and_then(site_of_address), center) {
+            (Some(site), Some(id)) => {
+                numbers.insert(id, site);
+                Some(site)
+            }
+            (site, id) => site.or_else(|| numbers.get(&id?).copied()),
+        };
         return known.map(Whereabouts::Site).or_else(|| center.map(Whereabouts::Elsewhere));
     }
     match v["status"].as_u64()? {
@@ -261,6 +266,14 @@ impl ServerConfig {
     }
 }
 
+/// A server worth joining, as an index into `SITES` and a round trip in milliseconds.
+#[derive(Debug, PartialEq)]
+pub struct Near {
+    pub job: String,
+    pub site: usize,
+    pub ms: f32,
+}
+
 /// What has been learned this session. Servers don't move, so answers are kept.
 #[derive(Default)]
 pub struct Atlas {
@@ -295,25 +308,25 @@ impl Atlas {
         self.site(job).and_then(|s| self.ping_to(s)).map_or(f32::INFINITY, |p| p.typical)
     }
 
-    pub fn sort(&self, list: &mut [&ServerItem], by: SortBy) {
+    pub fn sort(&self, list: &mut [&Server], by: SortBy) {
         list.sort_by(|a, b| match by {
-            SortBy::Nearest => self.distance(&a.id).total_cmp(&self.distance(&b.id)),
+            SortBy::Nearest => self.distance(&a.job).total_cmp(&self.distance(&b.job)),
             SortBy::ServerPing => a.ping.unwrap_or(u64::MAX).cmp(&b.ping.unwrap_or(u64::MAX)),
-            SortBy::Emptiest => a.playing.cmp(&b.playing),
-            SortBy::Fullest => b.playing.cmp(&a.playing),
+            SortBy::Emptiest => a.seats.taken.cmp(&b.seats.taken),
+            SortBy::Fullest => b.seats.taken.cmp(&a.seats.taken),
             SortBy::Fps => b.fps.unwrap_or(0.0).total_cmp(&a.fps.unwrap_or(0.0)),
         });
     }
 
     /// The best server to join among those whose place is known: open, running well, and near.
     /// Differences under 8 ms can't be felt, so within those the crowd decides.
-    pub fn best<'a>(&self, list: impl IntoIterator<Item = &'a ServerItem>, c: &ServerConfig) -> Option<&'a ServerItem> {
-        let fine = |s: &&ServerItem| {
-            let full = self.places.get(&s.id) == Some(&Whereabouts::Full) || s.playing >= s.max_players;
-            !full && s.fps.is_none_or(|f| f >= f64::from(c.min_fps)) && self.distance(&s.id).is_finite()
+    pub fn best<'a>(&self, list: impl IntoIterator<Item = &'a Server>, c: &ServerConfig) -> Option<&'a Server> {
+        let fine = |s: &&Server| {
+            let full = self.places.get(&s.job) == Some(&Whereabouts::Full) || s.seats.full();
+            !full && s.fps.is_none_or(|f| f >= f64::from(c.min_fps)) && self.distance(&s.job).is_finite()
         };
-        let crowd = |s: &ServerItem| if c.prefer_quiet { s.playing as i64 } else { -(s.playing as i64) };
-        list.into_iter().filter(fine).min_by_key(|s| ((self.distance(&s.id) / 8.0) as i64, crowd(s)))
+        let crowd = |s: &Server| if c.prefer_quiet { s.seats.taken as i64 } else { -(s.seats.taken as i64) };
+        list.into_iter().filter(fine).min_by_key(|s| ((self.distance(&s.job) / 8.0) as i64, crowd(s)))
     }
 }
 
@@ -407,9 +420,10 @@ impl LogWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Seats;
 
-    fn server(id: &str, playing: u64, fps: f64) -> ServerItem {
-        ServerItem { id: id.to_owned(), playing, max_players: 30, ping: Some(100), fps: Some(fps) }
+    fn server(id: &str, playing: u64, fps: f64) -> Server {
+        Server { job: id.to_owned(), seats: Seats { taken: playing, all: 30 }, ping: Some(100), fps: Some(fps) }
     }
 
     fn atlas(pings: &[(usize, f32)], places: &[(&str, usize)]) -> Atlas {
@@ -423,24 +437,23 @@ mod tests {
 
     #[test]
     fn no_data_centre_is_listed_twice() {
-        let mut ids = HashSet::new();
         let mut nets = HashSet::new();
         for s in &SITES {
-            assert!(s.centers.iter().all(|c| ids.insert(c)), "{}", s.city);
             assert!(s.nets.iter().all(|n| nets.insert(n)), "{}", s.city);
         }
-        assert_eq!(SITES[site_of_center(295).unwrap()].city, "Singapore");
+        assert_eq!(SITES[site_of_address("128.116.50.33").unwrap()].city, "Singapore");
         assert_eq!(SITES[site_of_address("128.116.86.33").unwrap()].city, "São Paulo");
         assert_eq!(site_of_address("10.0.0.1"), None);
-        assert_eq!(site_of_center(1), None);
     }
 
     #[test]
     fn join_answers_are_understood() {
         let by = |v: Value| read_whereabouts(&v);
-        assert_eq!(by(json!({ "status": 2, "joinScript": { "DataCenterId": 337 } })), Some(Whereabouts::Site(1)));
-        let relay = json!({ "status": 2, "joinScript": { "UdmuxEndpoints": [{ "Address": "128.116.5.33" }], "MachineAddress": "10.1.2.3" } });
+        let relay = json!({ "status": 2, "joinScript": { "DataCenterId": 7001, "UdmuxEndpoints": [{ "Address": "128.116.5.33" }], "MachineAddress": "10.1.2.3" } });
+        assert_eq!(by(json!({ "status": 2, "joinScript": { "DataCenterId": 7001 } })), Some(Whereabouts::Elsewhere(7001)));
         assert_eq!(by(relay), Some(Whereabouts::Site(5)));
+        let number_only = json!({ "status": 2, "joinScript": { "DataCenterId": 7001, "MachineAddress": "10.1.2.3" } });
+        assert_eq!(by(number_only), Some(Whereabouts::Site(5)), "learned from the answer before");
         assert_eq!(by(json!({ "status": 2, "joinScript": { "DataCenterId": 99999 } })), Some(Whereabouts::Elsewhere(99999)));
         assert_eq!(by(json!({ "status": 22, "joinScript": null })), Some(Whereabouts::Full));
         assert_eq!(by(json!({ "status": 12 })), Some(Whereabouts::Closed));
@@ -453,10 +466,10 @@ mod tests {
         let a = atlas(&[(0, 38.0), (1, 104.0), (3, 41.0)], &[("far", 1), ("near", 0), ("full", 0), ("slow", 0), ("near2", 3)]);
         let list = [server("far", 5, 60.0), server("near", 10, 60.0), server("full", 30, 60.0), server("slow", 9, 12.0), server("near2", 20, 60.0), server("unknown", 1, 60.0)];
         let c = ServerConfig::default();
-        assert_eq!(a.best(&list, &c).unwrap().id, "near", "38 and 41 ms fall in different 8 ms steps");
+        assert_eq!(a.best(&list, &c).unwrap().job, "near", "38 and 41 ms fall in different 8 ms steps");
         let a = atlas(&[(0, 41.0), (3, 46.0)], &[("near", 0), ("near2", 3)]);
-        assert_eq!(a.best(&list, &c).unwrap().id, "near2", "as near, and livelier");
-        assert_eq!(a.best(&list, &ServerConfig { prefer_quiet: true, ..c.clone() }).unwrap().id, "near");
+        assert_eq!(a.best(&list, &c).unwrap().job, "near2", "as near, and livelier");
+        assert_eq!(a.best(&list, &ServerConfig { prefer_quiet: true, ..c.clone() }).unwrap().job, "near");
         assert!(atlas(&[], &[]).best(&list, &c).is_none(), "never guesses");
     }
 
@@ -466,9 +479,9 @@ mod tests {
         let (x, y, z) = (server("a", 1, 60.0), server("b", 2, 60.0), server("c", 3, 60.0));
         let mut list = vec![&x, &z, &y];
         a.sort(&mut list, SortBy::Nearest);
-        assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
+        assert_eq!(list.iter().map(|s| s.job.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
         a.sort(&mut list, SortBy::Fullest);
-        assert_eq!(list[0].id, "c");
+        assert_eq!(list[0].job, "c");
     }
 
     #[test]

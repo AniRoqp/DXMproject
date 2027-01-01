@@ -1,19 +1,21 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Draws the avatar on the graphics card, into a picture that egui then shows like any other.
 //!
 //! The older painter sorted whole triangles by distance, which cannot be right for clothes worn
 //! over clothes: skin showed through shirts and layers swapped places. A depth buffer decides for
 //! every pixel instead. Nothing is drawn while the view stays the same.
 
-use eframe::egui::{Color32, TextureId};
+use eframe::egui::TextureId;
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt};
 
-use crate::avatar_3d::{Avatar3DModel, LoadedTexture};
+use crate::avatar_3d::{Corner, Part};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
-const VERTEX: usize = 9 * 4;
 
 /// Where the camera is. Also says whether the last picture is still the right one.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -25,15 +27,11 @@ pub struct View {
     pub size: [u32; 2],
 }
 
+/// A part of the figure, as the graphics card has it.
 struct Batch {
-    from: u32,
-    to: u32,
-    texture: wgpu::BindGroup,
-}
-
-struct Scene {
-    vertices: wgpu::Buffer,
-    batches: Vec<Batch>,
+    corners: wgpu::Buffer,
+    count: u32,
+    picture: wgpu::BindGroup,
 }
 
 struct Target {
@@ -52,7 +50,7 @@ pub struct AvatarGpu {
     camera_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    scene: Option<Scene>,
+    figure: Vec<Batch>,
     target: Option<Target>,
     drawn: Option<View>,
 }
@@ -80,6 +78,11 @@ impl AvatarGpu {
             }
             None => None,
         }
+    }
+
+    /// One more on the same graphics card, for another avatar on screen.
+    pub fn another(&self) -> Option<Self> {
+        Self::new(&self.state)
     }
 
     fn build(state: &RenderState) -> Self {
@@ -136,7 +139,7 @@ impl AvatarGpu {
                     entry_point: Some("vertex"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: VERTEX as u64,
+                        array_stride: size_of::<Corner>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![
                             0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4
@@ -197,60 +200,28 @@ impl AvatarGpu {
             camera_group,
             texture_layout,
             sampler,
-            scene: None,
+            figure: Vec::new(),
             target: None,
             drawn: None,
         }
     }
 
-    /// Takes over a new avatar. Call once per model.
-    pub fn load(&mut self, model: &Avatar3DModel, textures: &[LoadedTexture]) {
+    /// Takes over a new avatar. Call once for each.
+    pub fn load(&mut self, parts: &[Part]) {
         let plain = self.upload(1, 1, &[255; 4]);
-        let pictures: Vec<Option<wgpu::BindGroup>> = textures
-            .iter()
-            .map(|t| t.pixels.as_ref().map(|p| self.upload(p.width(), p.height(), p.as_raw())))
-            .collect();
-        let mut order: Vec<usize> = (0..model.triangles.len()).collect();
-        let picture = |i: usize| {
-            let wanted = model.triangles[i].texture_index;
-            wanted.filter(|t| pictures.get(*t).is_some_and(Option::is_some))
+        let take = |part: &Part| Batch {
+            corners: self.state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("avatar"),
+                contents: part.bytes(),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            count: part.count(),
+            picture: match &part.picture {
+                Some(p) => self.upload(p.width(), p.height(), p.as_raw()),
+                None => plain.clone(),
+            },
         };
-        order.sort_by_key(|i| picture(*i));
-
-        let mut bytes = Vec::with_capacity(order.len() * 3 * VERTEX);
-        let mut batches: Vec<Batch> = Vec::new();
-        let mut current = None;
-        for (n, i) in order.iter().enumerate() {
-            let (tri, tex) = (&model.triangles[*i], picture(*i));
-            if current != Some(tex) {
-                current = Some(tex);
-                let group = tex.and_then(|t| pictures[t].clone()).unwrap_or_else(|| plain.clone());
-                batches.push(Batch { from: n as u32 * 3, to: 0, texture: group });
-            }
-            if let Some(b) = batches.last_mut() {
-                b.to = n as u32 * 3 + 3;
-            }
-            for v in &tri.v {
-                let paint = match tex {
-                    // The picture already holds the colour; only see-through parts matter.
-                    Some(_) => Color32::from_rgba_unmultiplied(255, 255, 255, 255),
-                    None if v.color != Color32::WHITE => v.color,
-                    None => tri.base_color,
-                };
-                let [r, g, b, _] = paint.to_srgba_unmultiplied();
-                let p: [f32; 3] = std::array::from_fn(|k| (v.pos[k] - model.center[k]) * model.scale);
-                for f in p.iter().chain(&v.normal).chain(&[v.uv[0], 1.0 - v.uv[1]]) {
-                    bytes.extend_from_slice(&f.to_le_bytes());
-                }
-                bytes.extend_from_slice(&[r, g, b, tri.base_color.a()]);
-            }
-        }
-        let vertices = self.state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("avatar"),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        self.scene = Some(Scene { vertices, batches });
+        self.figure = parts.iter().map(take).collect();
         self.drawn = None;
     }
 
@@ -297,8 +268,7 @@ impl AvatarGpu {
 
     /// The avatar seen from `view`, drawn again only when something changed.
     pub fn picture(&mut self, view: View) -> Option<TextureId> {
-        self.scene.as_ref()?;
-        if view.size.contains(&0) {
+        if self.figure.is_empty() || view.size.contains(&0) {
             return None;
         }
         if self.target.as_ref().is_none_or(|t| t.size != view.size) {
@@ -344,7 +314,7 @@ impl AvatarGpu {
     }
 
     fn draw(&self, view: View) {
-        let (Some(scene), Some(target)) = (&self.scene, &self.target) else { return };
+        let Some(target) = &self.target else { return };
         let (w, h) = (view.size[0] as f32, view.size[1] as f32);
         let reach = h * 0.49 * view.zoom;
         let camera: [f32; 12] = [
@@ -390,13 +360,13 @@ impl AvatarGpu {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera_group, &[]);
-            pass.set_vertex_buffer(0, scene.vertices.slice(..));
             // Everything you can't see through first, then glass, lace and soft edges over it.
             for pipeline in [&self.solid, &self.soft] {
                 pass.set_pipeline(pipeline);
-                for b in &scene.batches {
-                    pass.set_bind_group(1, &b.texture, &[]);
-                    pass.draw(b.from..b.to, 0..1);
+                for part in &self.figure {
+                    pass.set_bind_group(1, &part.picture, &[]);
+                    pass.set_vertex_buffer(0, part.corners.slice(..));
+                    pass.draw(0..part.count, 0..1);
                 }
             }
         }
@@ -536,17 +506,12 @@ mod tests {
         };
         let mut gpu = AvatarGpu::new(&state).expect("pipelines");
         let scope = state.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let size = crate::types::AvatarScales { height: 1.0, width: 1.0, head: 1.0, depth: 1.0, proportion: 0.0, body_type: 0.0 };
-        let look = crate::types::AvatarState {
-            avatar_type: "R15".to_owned(),
-            scales: size,
-            colors: crate::types::BodyColors([[200, 90, 60]; 6]),
-            wearing: Vec::new(),
-        };
-        let crate::avatar_3d::Loaded::New { model, textures, .. } = crate::avatar_3d::demo_figure(&look) else {
+        let colors = crate::types::BodyColors([[200, 90, 60]; 6]);
+        let look = crate::types::AvatarLook { colors, ..crate::types::AvatarLook::wearing(Vec::new()) };
+        let crate::avatar_3d::Loaded::New { mut figure, .. } = crate::avatar_3d::demo_figure(&look) else {
             panic!("no figure")
         };
-        gpu.load(&model, &textures);
+        gpu.load(&figure.take_parts());
         let view = View { yaw: 0.4, pitch: 0.1, zoom: 1.0, size: [320, 480] };
         assert!(gpu.picture(view).is_some());
         let problem = ready(scope.pop()).unwrap();

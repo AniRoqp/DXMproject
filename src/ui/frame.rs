@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! The window's own edge: minimise, maximise and close in the app's style, and moving and resizing
 //! without the grey Windows title bar.
 
-use eframe::egui::{self, pos2, vec2, Color32, CursorIcon, Rect, ResizeDirection, Sense, Stroke, ViewportCommand};
+use eframe::egui::{self, pos2, vec2, Color32, CursorIcon, Rect, ResizeDirection, Sense, Stroke, Ui, ViewportCommand};
 
 use crate::theme::pal;
 use crate::ui::glass;
@@ -49,7 +52,7 @@ fn resize_cursor(d: ResizeDirection) -> CursorIcon {
 }
 
 /// Makes an empty area move the window. Double-click fills the screen, or goes back.
-pub fn drag_area(ui: &egui::Ui, rect: Rect, name: &str) {
+pub fn drag_area(ui: &Ui, rect: Rect, name: &str) {
     let r = ui.interact(rect, egui::Id::NULL.with(("window-drag", name)), Sense::click_and_drag());
     if r.double_clicked() {
         let full = ui.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -60,7 +63,7 @@ pub fn drag_area(ui: &egui::Ui, rect: Rect, name: &str) {
 }
 
 /// The strip at the top with the window buttons. Draws nothing below itself.
-pub fn window_frame(ui: &mut egui::Ui) {
+pub fn window_frame(ui: &mut Ui) {
     let (maximized, focused) = ui.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().focused.unwrap_or(true)));
     egui::Panel::top("window-frame")
         .resizable(false)
@@ -87,7 +90,7 @@ pub fn window_frame(ui: &mut egui::Ui) {
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                 let hot = r.hovered() || r.has_focus();
                 if hot {
-                    let fill = if i == 2 { Color32::from_rgb(232, 60, 60) } else { p.selected_bg };
+                    let fill = if i == 2 { Color32::from_rgb(232, 60, 60) } else { p.inside.chosen };
                     ui.painter().rect_filled(rect, 10, fill);
                 }
                 let color = match (hot, i) {

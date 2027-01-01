@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! What the user arranged and wrote: the order of the menu, and the blocks of the home page.
 //!
 //! A layout can also be pasted from somebody else, so reading one trusts nothing: unknown parts
@@ -11,17 +14,21 @@ pub enum Tab {
     Charts,
     Friends,
     Avatar,
+    Shop,
+    Studio,
     Robux,
     Alerts,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 9] = [
         (Self::Home, "Home"),
         (Self::Charts, "Charts"),
         (Self::Friends, "Friends"),
         (Self::Avatar, "Avatar"),
+        (Self::Shop, "Shop"),
+        (Self::Studio, "Studio"),
         (Self::Robux, "Robux"),
         (Self::Alerts, "Alerts"),
         (Self::Settings, "Settings"),
@@ -30,11 +37,18 @@ impl Tab {
     pub fn name(self) -> &'static str {
         Self::ALL[self as usize].1
     }
+
+    /// The pages one goes to all the time. The others are in the menu under the user's picture, or
+    /// have a button of their own at the top right.
+    fn usually_in_the_bar(self) -> bool {
+        !matches!(self, Self::Studio | Self::Robux | Self::Alerts | Self::Settings)
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct TabItem {
     pub tab: Tab,
+    /// In the bar at the top. If not, it is in the menu under the user's picture.
     pub shown: bool,
     /// The user's own word for it. Empty: the usual one.
     pub label: String,
@@ -71,17 +85,20 @@ pub enum Block {
     Friends,
     Recent,
     Favorites,
+    /// What Roblox picked for the player.
+    ForYou,
     Charts,
     Text(TextCard),
     Links { title: String, buttons: Vec<LinkButton> },
     Picture { source: String, height: u16 },
 }
 
-const BUILT_IN: [(Block, &str, &str); 5] = [
+const BUILT_IN: [(Block, &str, &str); 6] = [
     (Block::Hero, "hero", "Continue playing and you"),
     (Block::Friends, "friends", "Friends"),
     (Block::Recent, "recent", "Jump back in"),
     (Block::Favorites, "favorites", "Favorites"),
+    (Block::ForYou, "for-you", "Recommended by Roblox"),
     (Block::Charts, "charts", "Charts"),
 ];
 
@@ -117,6 +134,8 @@ pub struct Layout {
     pub home: Vec<HomeItem>,
 }
 
+/// Layouts without this number are from when every page was in the bar.
+const VERSION: u64 = 2;
 const MAX_BLOCKS: usize = 40;
 const MAX_BUTTONS: usize = 24;
 const APP_NAME: &str = "DXMproject";
@@ -125,7 +144,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             name: APP_NAME.to_owned(),
-            tabs: Tab::ALL.iter().map(|(tab, _)| TabItem { tab: *tab, shown: true, label: String::new() }).collect(),
+            tabs: Tab::ALL.map(|(tab, _)| TabItem { tab, shown: tab.usually_in_the_bar(), label: String::new() }).to_vec(),
             home: BUILT_IN.iter().zip(1..).map(|(b, id)| HomeItem { id, shown: true, block: b.0.clone() }).collect(),
         }
     }
@@ -196,19 +215,20 @@ impl Layout {
                 v
             })
             .collect();
-        json!({ "name": self.name, "tabs": tabs, "home": home })
+        json!({ "version": VERSION, "name": self.name, "tabs": tabs, "home": home })
     }
 
     pub fn from_json(v: &Value) -> Self {
         let usual = Self::default();
         let shown = |v: &Value| v["shown"].as_bool().unwrap_or(true);
+        let crowded = v["version"].as_u64().unwrap_or(0) < VERSION;
 
         let mut tabs: Vec<TabItem> = Vec::new();
         for t in v["tabs"].as_array().into_iter().flatten() {
             let Some((tab, _)) = Tab::ALL.iter().find(|x| t["tab"] == x.1) else { continue };
             if tabs.iter().all(|x| x.tab != *tab) {
-                // Without Settings there would be no way back.
-                tabs.push(TabItem { tab: *tab, shown: shown(t) || *tab == Tab::Settings, label: short(&t["label"], 16) });
+                let shown = shown(t) && (!crowded || tab.usually_in_the_bar());
+                tabs.push(TabItem { tab: *tab, shown, label: short(&t["label"], 16) });
             }
         }
         // Tabs that a newer version brings go where that version puts them.
@@ -245,10 +265,15 @@ impl Layout {
             };
             home.push(HomeItem { id: home.len() as u32 + 1, shown: shown(h), block });
         }
+        // So do blocks, which go below the one they usually follow.
+        let mut above = None;
         for b in BUILT_IN {
-            if home.iter().all(|h| h.block != b.0) {
-                home.push(HomeItem { id: home.len() as u32 + 1, shown: true, block: b.0 });
-            }
+            let at = home.iter().position(|h| h.block == b.0).unwrap_or_else(|| {
+                let at = above.map_or(0, |i: usize| i + 1);
+                home.insert(at, HomeItem { id: home.len() as u32 + 1, shown: true, block: b.0 });
+                at
+            });
+            above = Some(at);
         }
         let name = short(&v["name"], 24);
         Self { name: if name.trim().is_empty() { APP_NAME.to_owned() } else { name }, tabs, home }
@@ -320,6 +345,24 @@ mod tests {
     }
 
     #[test]
+    fn what_is_new_goes_where_it_usually_is() {
+        // Saved by 1.1.0, with the charts moved to the top.
+        let v = json!({
+            "tabs": [{ "tab": "Avatar" }, { "tab": "Home" }, { "tab": "Studio" }, { "tab": "Settings" }],
+            "home": [{ "kind": "charts" }, { "kind": "hero" }, { "kind": "friends" }, { "kind": "recent" }, { "kind": "favorites" },
+                { "kind": "text", "title": "Mine" }],
+        });
+        let l = Layout::from_json(&v);
+        let names: Vec<_> = l.home.iter().map(|h| h.block.name()).collect();
+        assert_eq!(names[4..], ["Favorites", "Recommended by Roblox", "Mine"]);
+        assert_eq!(l.tabs.iter().position(|t| t.tab == Tab::Shop), Some(4));
+        let bar: Vec<_> = l.tabs.iter().filter(|t| t.shown).map(|t| t.tab.name()).collect();
+        assert_eq!(bar, ["Avatar", "Charts", "Friends", "Home", "Shop"], "1.1.0 had everything in the bar");
+        let ids: std::collections::HashSet<_> = l.home.iter().map(|h| h.id).collect();
+        assert_eq!(ids.len(), 7);
+    }
+
+    #[test]
     fn damaged_layouts_are_repaired() {
         let v = json!({
             "name": "  ",
@@ -328,14 +371,13 @@ mod tests {
         });
         let l = Layout::from_json(&v);
         assert_eq!(l.name, "DXMproject");
-        assert_eq!(l.tabs.len(), 7);
-        assert!(l.tabs.iter().find(|t| t.tab == Tab::Settings).unwrap().shown, "the way back stays");
+        assert_eq!(l.tabs.len(), Tab::ALL.len());
         assert_eq!(l.home.iter().filter(|h| h.block == Block::Charts).count(), 1);
-        assert_eq!(l.home.len(), 5);
+        assert_eq!(l.home.len(), BUILT_IN.len());
         let mut ids: Vec<_> = l.home.iter().map(|h| h.id).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), BUILT_IN.len());
     }
 
     #[test]

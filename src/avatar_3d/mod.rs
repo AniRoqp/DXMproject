@@ -1,0 +1,303 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
+//! The avatar you can turn on the Avatar page: getting it from Roblox, reading its files, a figure
+//! of boxes for when there is no account, and the card that shows it.
+//!
+//! `avatar_gpu` does the drawing. What it takes are the parts of a figure, which are made here the
+//! way the graphics card reads them.
+
+mod fetch;
+mod figure;
+mod read;
+mod view;
+
+use eframe::egui::TextureId;
+use image::RgbaImage;
+
+use crate::avatar_gpu::{AvatarGpu, View};
+
+pub use fetch::{load_avatar_3d_data, load_flat_look, load_look};
+pub use figure::demo_figure;
+pub use view::Camera;
+
+/// A corner of a triangle. The graphics card reads it as it is.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Corner {
+    pos: [f32; 3],
+    /// All zero until [`triangle`] has filled it in.
+    normal: [f32; 3],
+    /// Counted from the top left of the picture.
+    uv: [f32; 2],
+    /// Red, green, blue, and 255 for what can't be seen through.
+    paint: [u8; 4],
+}
+
+/// `Part::bytes` would hand out gaps otherwise.
+const _: () = assert!(size_of::<Corner>() == 9 * 4);
+
+/// Puts the corners in the order that makes the side their normals point to the front. Clothes are
+/// often a single sheet, and the order is how the graphics card tells inside from outside. Corners
+/// without a normal get the triangle's own. Nothing when it has no size.
+fn triangle(mut corners: [Corner; 3]) -> Option<[Corner; 3]> {
+    let edge = |to: usize| std::array::from_fn(|k| corners[to].pos[k] - corners[0].pos[k]);
+    let mut facing = unit(cross(edge(1), edge(2)))?;
+    if corners.iter().map(|c| dot(c.normal, facing)).sum::<f32>() < 0.0 {
+        corners.swap(1, 2);
+        facing = facing.map(|n| -n);
+    }
+    for c in &mut corners {
+        c.normal = unit(c.normal).unwrap_or(facing);
+    }
+    Some(corners)
+}
+
+/// Everything that has the same picture on it, or none.
+pub struct Part {
+    /// Three for every triangle.
+    corners: Vec<Corner>,
+    pub picture: Option<RgbaImage>,
+}
+
+impl Part {
+    /// A picture holds the colours already. All that still counts of the paint is how see-through
+    /// it is. Without a picture that was meant to be there, the paint is what there is to see.
+    fn new(mut corners: Vec<Corner>, picture: Option<RgbaImage>) -> Self {
+        if picture.is_some() {
+            corners.iter_mut().for_each(|c| c.paint[..3].fill(255));
+        }
+        Self { corners, picture }
+    }
+
+    pub fn count(&self) -> u32 {
+        self.corners.len() as u32
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        let corners = self.corners.as_slice();
+        // Nothing but numbers without gaps, so every byte of it has a value.
+        unsafe { std::slice::from_raw_parts(corners.as_ptr().cast(), size_of_val(corners)) }
+    }
+}
+
+/// How a shape gets to where the camera looks: its middle to 0, and its ends to -1 and 1.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Frame {
+    center: [f32; 3],
+    scale: f32,
+}
+
+impl Frame {
+    fn place(self, corners: &mut [Corner]) {
+        for c in corners {
+            c.pos = std::array::from_fn(|k| (c.pos[k] - self.center[k]) * self.scale);
+        }
+    }
+}
+
+pub struct Figure {
+    parts: Vec<Part>,
+    /// The yaw at which it first faces the user.
+    first_yaw: f32,
+}
+
+impl Figure {
+    /// Puts another drawing of the same avatar into this one. What both show is there only once.
+    fn add(&mut self, other: Self) {
+        let new = other.parts.into_iter().filter(|part| self.parts.iter().all(|known| known.corners != part.corners));
+        let new: Vec<_> = new.collect();
+        self.parts.extend(new);
+    }
+
+    /// The graphics card needs them only once, and they can be tens of megabytes. So whoever asks
+    /// gets to keep them, and there are none the second time.
+    pub fn take_parts(&mut self) -> Vec<Part> {
+        std::mem::take(&mut self.parts)
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The same direction with length 1, if it is a direction at all.
+fn unit(a: [f32; 3]) -> Option<[f32; 3]> {
+    let length = dot(a, a).sqrt();
+    (length > 0.0 && length.is_finite()).then(|| a.map(|n| n / length))
+}
+
+pub enum Loaded {
+    New {
+        /// Whose avatar it is. Nothing for the figure of boxes, which could be anyone.
+        user_id: Option<u64>,
+        figure: Figure,
+        /// Where Roblox keeps this drawing. Tells a new drawing from the one on screen.
+        url: Option<String>,
+    },
+    /// Roblox's drawing is still the one on screen.
+    Same,
+}
+
+/// The card with the avatar on it: who stands there, and where the camera is. Lasts between frames.
+#[derive(Default)]
+pub struct Stage {
+    actor: Option<Actor>,
+    camera: Camera,
+    /// The user chose 2D.
+    flat: bool,
+    /// Nothing when the graphics driver refused it. The card then only has the flat picture.
+    pub gpu: Option<AvatarGpu>,
+    pub loading: bool,
+    /// Something changed while loading, so it has to load once more.
+    pub outdated: bool,
+    /// Why the last load came to nothing.
+    pub problem: Option<String>,
+}
+
+struct Actor {
+    figure: Figure,
+    /// The account it was loaded for.
+    user: u64,
+    /// As in [`Loaded::New`].
+    url: Option<String>,
+}
+
+impl Stage {
+    pub fn with(gpu: Option<AvatarGpu>) -> Self {
+        Self { gpu, ..Self::default() }
+    }
+
+    /// Nobody is on it yet.
+    pub fn is_empty(&self) -> bool {
+        self.actor.is_none()
+    }
+
+    /// Where the drawing on screen is from.
+    pub fn url(&self) -> Option<&str> {
+        self.actor.as_ref()?.url.as_deref()
+    }
+
+    /// Forgets the avatar.
+    pub fn clear(&mut self) {
+        *self = Self::with(self.gpu.take());
+    }
+
+    /// Puts a finished load on screen. `user` is the account in use now: an avatar that turns out to
+    /// be someone else's came too late and is dropped.
+    pub fn take_in(&mut self, user: u64, loaded: Loaded) {
+        if let Loaded::New { user_id, figure, url } = loaded {
+            if user_id.is_some_and(|other| other != user) {
+                return;
+            }
+            // After a change of clothes the avatar stays the way the user turned it.
+            if self.actor.as_ref().is_none_or(|before| before.user != user) {
+                self.camera = Camera { zoom: self.camera.zoom, ..Camera::facing(figure.first_yaw) };
+            }
+            self.actor = Some(Actor { figure, user, url });
+        }
+        self.problem = None;
+    }
+
+    fn reset_camera(&mut self) {
+        self.camera = Camera::facing(self.actor.as_ref().map_or(0.0, |actor| actor.figure.first_yaw));
+    }
+
+    /// The avatar as the camera sees it, `size` pixels large.
+    fn picture(&mut self, size: [u32; 2]) -> Option<TextureId> {
+        let gpu = self.gpu.as_mut()?;
+        let parts = self.actor.as_mut()?.figure.take_parts();
+        if !parts.is_empty() {
+            gpu.load(&parts);
+        }
+        let Camera { yaw, pitch, zoom } = self.camera;
+        gpu.picture(View { yaw, pitch, zoom, size })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loaded(user_id: Option<u64>, first_yaw: f32) -> Loaded {
+        Loaded::New {
+            user_id,
+            figure: Figure { parts: vec![Part::new(Vec::new(), None)], first_yaw },
+            url: Some(format!("https://t0.rbxcdn.com/{first_yaw}")),
+        }
+    }
+
+    fn user(stage: &Stage) -> Option<u64> {
+        stage.actor.as_ref().map(|actor| actor.user)
+    }
+
+    /// Whether the graphics card still has to be told about what is on screen.
+    fn is_new(stage: &mut Stage) -> bool {
+        !stage.actor.as_mut().unwrap().figure.take_parts().is_empty()
+    }
+
+    #[test]
+    fn a_change_of_clothes_keeps_the_angle_and_another_user_does_not() {
+        let mut stage = Stage { problem: Some("Gone.".to_owned()), loading: true, ..Default::default() };
+        stage.camera.zoom = 1.5;
+        stage.take_in(7, loaded(Some(7), 0.4));
+        assert_eq!(stage.camera, Camera { yaw: 0.4, pitch: 0.05, zoom: 1.5 });
+        assert_eq!((user(&stage), stage.url()), (Some(7), Some("https://t0.rbxcdn.com/0.4")));
+        assert!(stage.problem.is_none() && stage.loading && !stage.flat);
+        assert!(is_new(&mut stage) && !is_new(&mut stage), "once is enough");
+
+        (stage.camera.yaw, stage.camera.pitch) = (2.0, -0.3);
+        stage.take_in(7, loaded(Some(7), 0.9));
+        assert_eq!(stage.camera, Camera { yaw: 2.0, pitch: -0.3, zoom: 1.5 });
+        assert!(is_new(&mut stage));
+
+        stage.take_in(8, loaded(None, 0.9));
+        assert_eq!(stage.camera, Camera { yaw: 0.9, pitch: 0.05, zoom: 1.5 });
+        assert_eq!(user(&stage), Some(8));
+        stage.camera.yaw = 3.0;
+        stage.reset_camera();
+        assert_eq!(stage.camera, Camera { yaw: 0.9, pitch: 0.05, zoom: 1.0 });
+    }
+
+    #[test]
+    fn a_picture_takes_the_place_of_the_paint_but_not_of_the_glass() {
+        let corner = Corner { pos: [1.0; 3], normal: [0.0; 3], uv: [0.0; 2], paint: [9, 8, 7, 100] };
+        let paint = |picture| Part::new(vec![corner], picture).corners[0].paint;
+        assert_eq!((paint(None), paint(Some(RgbaImage::new(1, 1)))), ([9, 8, 7, 100], [255, 255, 255, 100]));
+        let part = Part::new(vec![corner; 3], None);
+        assert_eq!((part.count(), part.bytes().len()), (3, 108));
+        assert_eq!((&part.bytes()[..4], &part.bytes()[104..]), (&1.0_f32.to_ne_bytes()[..], &[9, 8, 7, 100][..]));
+    }
+
+    #[test]
+    fn someone_elses_avatar_is_not_shown() {
+        let mut stage = Stage::default();
+        stage.take_in(7, loaded(Some(8), 0.4));
+        assert!(stage.is_empty() && user(&stage).is_none() && stage.url().is_none());
+    }
+
+    #[test]
+    fn the_same_drawing_changes_nothing_but_the_error() {
+        let mut stage = Stage::default();
+        stage.take_in(7, loaded(Some(7), 0.4));
+        assert!(is_new(&mut stage));
+        (stage.camera.yaw, stage.problem) = (1.0, Some("Gone.".to_owned()));
+        stage.take_in(7, Loaded::Same);
+        assert!(stage.problem.is_none() && !is_new(&mut stage) && stage.url().is_some());
+        assert_eq!(stage.camera.yaw, 1.0);
+    }
+
+    #[test]
+    fn clear_goes_back_to_the_start() {
+        let mut stage = Stage { flat: true, loading: true, outdated: true, ..Default::default() };
+        stage.take_in(7, loaded(Some(7), 0.4));
+        stage.clear();
+        assert!(!stage.flat && !stage.loading && !stage.outdated && stage.is_empty());
+        assert!(stage.url().is_none() && user(&stage).is_none());
+        assert_eq!(stage.camera, Camera { yaw: 0.0, pitch: 0.05, zoom: 1.0 });
+    }
+}

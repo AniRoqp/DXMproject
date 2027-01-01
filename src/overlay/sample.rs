@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! The numbers themselves, all from counters Windows already keeps.
 //!
 //! Frames come from the graphics kernel's per-process statistics, the same source Task Manager

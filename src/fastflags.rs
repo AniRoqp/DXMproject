@@ -1,474 +1,722 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
+//! FastFlags: settings Roblox reads from a file in its own version folder when it starts.
+//!
+//! The settings page offers a few choices and a free list of flags. They are kept in a file of our
+//! own and written into Roblox's file from there. That one may also hold flags of other tools or of
+//! the user's own hand, so only what belongs to us is ever changed in it.
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Number, Value};
 
+use crate::app::DEMO;
 use crate::auth::{data_dir, load_settings};
 use crate::roblox_process::find_player;
+use crate::studio;
+use crate::types::{Saved, choices};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RendererMode {
-    #[default]
-    Auto,
-    D3D11,
-    Vulkan,
-    OpenGL,
-}
+/// Flag names and their values, in the order they are shown and written.
+type Flags = BTreeMap<String, Value>;
 
-impl RendererMode {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::D3D11, Self::Vulkan, Self::OpenGL];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Automatic (Default)",
-            Self::D3D11 => "Direct3D 11",
-            Self::Vulkan => "Vulkan",
-            Self::OpenGL => "OpenGL",
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::D3D11 => "d3d11",
-            Self::Vulkan => "vulkan",
-            Self::OpenGL => "opengl",
-        }
-    }
-
-    fn from_str(s: &str) -> Self {
-        match s {
-            "d3d11" => Self::D3D11,
-            "vulkan" => Self::Vulkan,
-            "opengl" => Self::OpenGL,
-            _ => Self::Auto,
-        }
+choices! {
+    #[derive(Default)]
+    pub enum Renderer {
+        #[default]
+        Auto = "Automatic (Default)" => "auto",
+        D3D11 = "Direct3D 11" => "d3d11",
+        Vulkan = "Vulkan" => "vulkan",
+        OpenGL = "OpenGL" => "opengl",
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LightingMode {
-    #[default]
-    Default,
-    Voxel,
-    ShadowMap,
-    Future,
-}
-
-impl LightingMode {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Voxel, Self::ShadowMap, Self::Future];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Game Default",
-            Self::Voxel => "Voxel (Fastest)",
-            Self::ShadowMap => "ShadowMap (Balanced)",
-            Self::Future => "Future (High Quality)",
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Voxel => "voxel",
-            Self::ShadowMap => "shadow_map",
-            Self::Future => "future",
-        }
-    }
-
-    fn from_str(s: &str) -> Self {
-        match s {
-            "voxel" => Self::Voxel,
-            "shadow_map" => Self::ShadowMap,
-            "future" => Self::Future,
-            _ => Self::Default,
-        }
+choices! {
+    #[derive(Default)]
+    pub enum Lighting {
+        #[default]
+        ByGame = "Game Default" => "default",
+        Voxel = "Voxel (Fastest)" => "voxel",
+        ShadowMap = "ShadowMap (Balanced)" => "shadow_map",
+        Future = "Future (High Quality)" => "future",
     }
 }
 
+choices! {
+    /// Each of them takes something out of the picture, or out of what Roblox sends home.
+    pub enum Switch {
+        Shadows = "Disable player & world shadows" => "disable_shadows",
+        Textures = "Low texture quality" => "low_quality_textures",
+        PostFx = "Disable post-processing (bloom/blur)" => "disable_post_fx",
+        Grass = "Disable 3D grass" => "disable_grass",
+        Telemetry = "Disable telemetry" => "disable_telemetry",
+    }
+}
+
+/// What the user chose. The default changes nothing in Roblox.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FastFlagsConfig {
-    pub renderer: RendererMode,
-    pub lighting: LightingMode,
-    pub disable_shadows: bool,
-    pub low_quality_textures: bool,
-    pub disable_post_fx: bool,
-    pub disable_grass: bool,
-    pub disable_telemetry: bool,
-    pub custom_flags: BTreeMap<String, Value>,
+    pub renderer: Renderer,
+    pub lighting: Lighting,
+    /// Which of [`Switch::ALL`] are on.
+    pub switches: [bool; Switch::ALL.len()],
+    /// Any other flag. These win over the choices above.
+    pub custom_flags: Flags,
 }
-
-/// Keys controlled by dxmproject's built-in FastFlags toggles so turning a
-/// toggle off cleanly removes its entries from `ClientAppSettings.json`.
-const BUILTIN_MANAGED_KEYS: [&str; 16] = [
-    "DFIntTaskSchedulerTargetFps",
-    "FFlagDebugGraphicsPreferD3D11",
-    "FFlagDebugGraphicsPreferVulkan",
-    "FFlagDebugGraphicsPreferOpenGL",
-    "FFlagDebugForceVoxel",
-    "FFlagDebugForceShadowMap",
-    "FFlagDebugForceFutureIsBrightPhase3",
-    "FIntRenderShadowIntensity",
-    "DFFlagTextureQualityOverrideEnabled",
-    "DFIntTextureQualityOverride",
-    "FFlagDisablePostFx",
-    "FIntFRMMinGrassDistance",
-    "FIntFRMMaxGrassDistance",
-    "FFlagDebugDisableTelemetryV2",
-    "FFlagDebugDisableTelemetryEventIngest",
-    "FFlagDebugDisableTelemetryPoint",
-];
-
-const EXTRA_MANAGED_KEYS: [&str; 1] = ["FFlagDebugDisableTelemetryCounter"];
 
 impl FastFlagsConfig {
-    pub fn apply_competitive_preset(&mut self) {
-        self.renderer = RendererMode::D3D11;
-        self.lighting = LightingMode::Voxel;
-        self.disable_shadows = true;
-        self.low_quality_textures = true;
-        self.disable_post_fx = true;
-        self.disable_grass = true;
-        self.disable_telemetry = true;
+    /// As many frames as possible.
+    pub fn choose_speed(&mut self) {
+        self.choose(Renderer::D3D11, Lighting::Voxel, &Switch::ALL);
     }
 
-    pub fn apply_quality_preset(&mut self) {
-        self.renderer = RendererMode::Auto;
-        self.lighting = LightingMode::Future;
-        self.disable_shadows = false;
-        self.low_quality_textures = false;
-        self.disable_post_fx = false;
-        self.disable_grass = false;
-        self.disable_telemetry = true;
+    /// The best picture.
+    pub fn choose_looks(&mut self) {
+        self.choose(Renderer::Auto, Lighting::Future, &[Switch::Telemetry]);
     }
 
-    pub fn reset_all(&mut self) {
-        *self = Self::default();
+    /// Everything the page has a list or a switch for. The user's own flags stay.
+    pub fn choose(&mut self, renderer: Renderer, lighting: Lighting, on: &[Switch]) {
+        (self.renderer, self.lighting) = (renderer, lighting);
+        self.switches = Switch::ALL.map(|s| on.contains(&s));
+    }
+
+    pub fn switch(&mut self, which: Switch) -> &mut bool {
+        &mut self.switches[which as usize]
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            renderer: Saved::from_saved(&v["renderer"]).unwrap_or_default(),
+            lighting: Saved::from_saved(&v["lighting"]).unwrap_or_default(),
+            switches: Switch::ALL.map(|s| v[s.saved()].as_bool().unwrap_or_default()),
+            custom_flags: flags_in(&v["custom_flags"]),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut file = json!({
+            "renderer": self.renderer.saved(),
+            "lighting": self.lighting.saved(),
+            "custom_flags": self.custom_flags,
+        });
+        for (switch, on) in Switch::ALL.iter().zip(self.switches) {
+            file[switch.saved()] = on.into();
+        }
+        file
     }
 }
 
-pub fn load_fastflags() -> FastFlagsConfig {
-    let path = data_dir().join("fastflags.json");
-    let Ok(text) = fs::read_to_string(&path) else {
-        return FastFlagsConfig::default();
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        return FastFlagsConfig::default();
-    };
-    let mut cfg = FastFlagsConfig::default();
-    if let Some(s) = v.get("renderer").and_then(|x| x.as_str()) {
-        cfg.renderer = RendererMode::from_str(s);
-    }
-    if let Some(s) = v.get("lighting").and_then(|x| x.as_str()) {
-        cfg.lighting = LightingMode::from_str(s);
-    }
-    cfg.disable_shadows = v
-        .get("disable_shadows")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    cfg.low_quality_textures = v
-        .get("low_quality_textures")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    cfg.disable_post_fx = v
-        .get("disable_post_fx")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    cfg.disable_grass = v
-        .get("disable_grass")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    cfg.disable_telemetry = v
-        .get("disable_telemetry")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    if let Some(obj) = v.get("custom_flags").and_then(|x| x.as_object()) {
-        for (k, val) in obj {
-            cfg.custom_flags.insert(k.clone(), val.clone());
+/// The flags of a JSON object, or none when it is something else.
+fn flags_in(v: &Value) -> Flags {
+    v.as_object().into_iter().flatten().map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+// ---------------------------------------------------------------- the choices as flags
+
+/// One position of a list, or one switch.
+#[derive(Clone, Copy)]
+enum Choice {
+    Draw(Renderer),
+    Light(Lighting),
+    Turn(Switch),
+}
+
+impl Choice {
+    fn is_on(self, cfg: &FastFlagsConfig) -> bool {
+        match self {
+            Self::Draw(with) => cfg.renderer == with,
+            Self::Light(with) => cfg.lighting == with,
+            Self::Turn(switch) => cfg.switches[switch as usize],
         }
     }
-    cfg
+
+    fn turn(self, cfg: &mut FastFlagsConfig, on: bool) {
+        match self {
+            Self::Turn(switch) => *cfg.switch(switch) = on,
+            // Saying no to one position of a list only matters while it is the chosen one.
+            _ if !on && !self.is_on(cfg) => {}
+            Self::Draw(with) => cfg.renderer = if on { with } else { Renderer::default() },
+            Self::Light(with) => cfg.lighting = if on { with } else { Lighting::default() },
+        }
+    }
+}
+
+/// The value a choice gives its flag. A choice that is off leaves the flag out.
+#[derive(Clone, Copy)]
+enum Set {
+    True,
+    Zero,
+}
+
+impl From<Set> for Value {
+    fn from(set: Set) -> Self {
+        match set {
+            Set::True => true.into(),
+            Set::Zero => 0.into(),
+        }
+    }
+}
+
+/// Belongs to the frame limit, which is a setting of its own and not part of the choices.
+const FRAME_LIMIT: &str = "DFIntTaskSchedulerTargetFps";
+
+#[rustfmt::skip]
+static CHOICES: [(&str, Set, Choice); 16] = {
+    use Choice::{Draw, Light, Turn};
+    [
+        ("FFlagDebugGraphicsPreferD3D11", Set::True, Draw(Renderer::D3D11)),
+        ("FFlagDebugGraphicsPreferVulkan", Set::True, Draw(Renderer::Vulkan)),
+        ("FFlagDebugGraphicsPreferOpenGL", Set::True, Draw(Renderer::OpenGL)),
+        ("FFlagDebugForceVoxel", Set::True, Light(Lighting::Voxel)),
+        ("FFlagDebugForceShadowMap", Set::True, Light(Lighting::ShadowMap)),
+        ("FFlagDebugForceFutureIsBrightPhase3", Set::True, Light(Lighting::Future)),
+        ("FIntRenderShadowIntensity", Set::Zero, Turn(Switch::Shadows)),
+        ("DFFlagTextureQualityOverrideEnabled", Set::True, Turn(Switch::Textures)),
+        ("DFIntTextureQualityOverride", Set::Zero, Turn(Switch::Textures)),
+        ("FFlagDisablePostFx", Set::True, Turn(Switch::PostFx)),
+        ("FIntFRMMinGrassDistance", Set::Zero, Turn(Switch::Grass)),
+        ("FIntFRMMaxGrassDistance", Set::Zero, Turn(Switch::Grass)),
+        ("FFlagDebugDisableTelemetryV2", Set::True, Turn(Switch::Telemetry)),
+        ("FFlagDebugDisableTelemetryEventIngest", Set::True, Turn(Switch::Telemetry)),
+        ("FFlagDebugDisableTelemetryPoint", Set::True, Turn(Switch::Telemetry)),
+        ("FFlagDebugDisableTelemetryCounter", Set::True, Turn(Switch::Telemetry)),
+    ]
+};
+
+/// Everything this app wants in Roblox's file. The user's own flags come last, so they win.
+fn wanted(cfg: &FastFlagsConfig, target_fps: Option<u32>) -> Flags {
+    let chosen = CHOICES.iter().filter(|(_, _, choice)| choice.is_on(cfg)).map(|(name, set, _)| ((*name).to_owned(), (*set).into()));
+    let limit = target_fps.map(|fps| (FRAME_LIMIT.to_owned(), fps.into()));
+    let custom = cfg.custom_flags.iter().map(|(name, value)| (name.trim().to_owned(), value.clone()));
+    chosen.chain(limit).chain(custom.filter(|(name, _)| !name.is_empty())).collect()
+}
+
+/// What Roblox's file should hold, given what it holds now.
+fn merged(mut flags: Flags, cfg: &FastFlagsConfig, target_fps: Option<u32>, removed: &[&str]) -> Flags {
+    let ours = |name: &str| name == FRAME_LIMIT || CHOICES.iter().any(|c| c.0 == name);
+    flags.retain(|name, _| !ours(name) && !removed.contains(&name.as_str()));
+    flags.extend(wanted(cfg, target_fps));
+    flags
+}
+
+// ---------------------------------------------------------------- our own file
+
+fn own_file() -> PathBuf {
+    data_dir().join("fastflags.json")
+}
+
+/// The saved choices. Whatever cannot be read is left at its default.
+pub fn load_fastflags() -> FastFlagsConfig {
+    if DEMO {
+        return FastFlagsConfig::default();
+    }
+    FastFlagsConfig::from_json(&read(&own_file()).unwrap_or_default())
 }
 
 pub fn save_fastflags(cfg: &FastFlagsConfig) -> Result<(), String> {
-    let custom_obj: Map<String, Value> = cfg
-        .custom_flags
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let v = json!({
-        "renderer": cfg.renderer.as_str(),
-        "lighting": cfg.lighting.as_str(),
-        "disable_shadows": cfg.disable_shadows,
-        "low_quality_textures": cfg.low_quality_textures,
-        "disable_post_fx": cfg.disable_post_fx,
-        "disable_grass": cfg.disable_grass,
-        "disable_telemetry": cfg.disable_telemetry,
-        "custom_flags": Value::Object(custom_obj),
-    });
-    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    fs::write(data_dir().join("fastflags.json"), text).map_err(|e| e.to_string())
+    if DEMO {
+        return Ok(());
+    }
+    write(&own_file(), &cfg.to_json())
 }
 
+fn read(file: &Path) -> Option<Value> {
+    let text = fs::read_to_string(file).ok()?;
+    // Some Windows editors put a mark in front, which is not JSON.
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+fn write(file: &Path, content: &Value) -> Result<(), String> {
+    let save = || {
+        fs::create_dir_all(file.parent().unwrap_or(file))?;
+        fs::write(file, format!("{content:#}"))
+    };
+    save().map_err(|e: std::io::Error| e.to_string())
+}
+
+// ---------------------------------------------------------------- values as text
+
+/// The value somebody typed. Quotes force text: `"240"` is not a number.
 pub fn parse_flag_value(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("true") {
-        return Value::Bool(true);
+    let text = raw.trim();
+    match text.to_ascii_lowercase().as_str() {
+        "true" => return true.into(),
+        "false" => return false.into(),
+        "null" => return Value::Null,
+        _ => {}
     }
-    if trimmed.eq_ignore_ascii_case("false") {
-        return Value::Bool(false);
+    if let Ok(whole) = text.parse::<i64>() {
+        return whole.into();
     }
-    if trimmed.eq_ignore_ascii_case("null") {
-        return Value::Null;
+    // Rust also reads "inf" and "NaN" as numbers; JSON has no such thing.
+    if let Some(number) = text.parse().ok().and_then(Number::from_f64) {
+        return number.into();
     }
-    if let Ok(int_val) = trimmed.parse::<i64>() {
-        return Value::from(int_val);
-    }
-    if let Ok(float_val) = trimmed.parse::<f64>() {
-        if let Some(num) = serde_json::Number::from_f64(float_val) {
-            return Value::Number(num);
-        }
-    }
-    if let Ok(Value::String(unquoted)) = serde_json::from_str::<Value>(trimmed) {
-        return Value::String(unquoted);
-    }
-    Value::String(trimmed.to_string())
+    serde_json::from_str::<String>(text).unwrap_or_else(|_| text.to_owned()).into()
 }
 
+/// For reading only: text that looks like a number is shown like one.
 pub fn format_flag_value(val: &Value) -> String {
     match val {
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Null => "null".to_string(),
+        Value::String(text) => text.clone(),
         other => other.to_string(),
     }
 }
 
-pub fn build_client_app_settings(
-    cfg: &FastFlagsConfig,
-    target_fps: Option<u32>,
-    existing: Option<&Map<String, Value>>,
-    removed_keys: &[&str],
-) -> Map<String, Value> {
-    let mut map = existing.cloned().unwrap_or_default();
+// ---------------------------------------------------------------- import and export
 
-    for key in BUILTIN_MANAGED_KEYS.iter().chain(EXTRA_MANAGED_KEYS.iter()) {
-        map.remove(*key);
-    }
-    for key in removed_keys {
-        map.remove(*key);
-    }
-
-    if let Some(fps) = target_fps {
-        map.insert("DFIntTaskSchedulerTargetFps".to_string(), Value::from(fps));
-    }
-
-    match cfg.renderer {
-        RendererMode::Auto => {}
-        RendererMode::D3D11 => {
-            map.insert("FFlagDebugGraphicsPreferD3D11".to_string(), Value::Bool(true));
-        }
-        RendererMode::Vulkan => {
-            map.insert("FFlagDebugGraphicsPreferVulkan".to_string(), Value::Bool(true));
-        }
-        RendererMode::OpenGL => {
-            map.insert("FFlagDebugGraphicsPreferOpenGL".to_string(), Value::Bool(true));
-        }
-    }
-
-    match cfg.lighting {
-        LightingMode::Default => {}
-        LightingMode::Voxel => {
-            map.insert("FFlagDebugForceVoxel".to_string(), Value::Bool(true));
-        }
-        LightingMode::ShadowMap => {
-            map.insert("FFlagDebugForceShadowMap".to_string(), Value::Bool(true));
-        }
-        LightingMode::Future => {
-            map.insert(
-                "FFlagDebugForceFutureIsBrightPhase3".to_string(),
-                Value::Bool(true),
-            );
-        }
-    }
-
-    if cfg.disable_shadows {
-        map.insert("FIntRenderShadowIntensity".to_string(), Value::from(0));
-    }
-
-    if cfg.low_quality_textures {
-        map.insert(
-            "DFFlagTextureQualityOverrideEnabled".to_string(),
-            Value::Bool(true),
-        );
-        map.insert("DFIntTextureQualityOverride".to_string(), Value::from(0));
-    }
-
-    if cfg.disable_post_fx {
-        map.insert("FFlagDisablePostFx".to_string(), Value::Bool(true));
-    }
-
-    if cfg.disable_grass {
-        map.insert("FIntFRMMinGrassDistance".to_string(), Value::from(0));
-        map.insert("FIntFRMMaxGrassDistance".to_string(), Value::from(0));
-    }
-
-    if cfg.disable_telemetry {
-        map.insert("FFlagDebugDisableTelemetryV2".to_string(), Value::Bool(true));
-        map.insert(
-            "FFlagDebugDisableTelemetryEventIngest".to_string(),
-            Value::Bool(true),
-        );
-        map.insert("FFlagDebugDisableTelemetryPoint".to_string(), Value::Bool(true));
-        map.insert(
-            "FFlagDebugDisableTelemetryCounter".to_string(),
-            Value::Bool(true),
-        );
-    }
-
-    // Apply user custom flags last so explicit overrides win.
-    for (k, v) in &cfg.custom_flags {
-        let key = k.trim();
-        if !key.is_empty() {
-            map.insert(key.to_string(), v.clone());
-        }
-    }
-
-    map
-}
-
+/// Takes over flags somebody pasted and tells how many of them are in effect now.
+///
+/// A flag that belongs to a switch or a list on the page moves that one. As a custom flag it would
+/// win over the switch, which would then seem broken. For the same reason a value the switch cannot
+/// give is left out and not counted, and so is the frame limit, which is kept with the settings.
 pub fn import_custom_flags_json(raw: &str, cfg: &mut FastFlagsConfig) -> Result<usize, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Paste a JSON object of FastFlags first.".to_string());
-    }
-    let val: Value = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Invalid JSON: {e}"))?;
-    let Some(obj) = val.as_object() else {
-        return Err("Expected a JSON object like {\"FFlagExample\": true}.".to_string());
-    };
-    let mut added = 0usize;
-    for (k, v) in obj {
-        let key = k.trim();
-        if !key.is_empty() {
-            cfg.custom_flags.insert(key.to_string(), v.clone());
-            added += 1;
+    let given = read_pasted(raw)?;
+    let mut next = cfg.clone();
+    let mut custom = given.clone();
+    let mut off = Vec::new();
+
+    for (name, set, choice) in &CHOICES {
+        let Some(value) = custom.remove(*name) else { continue };
+        if same(&value, &(*set).into()) {
+            next.custom_flags.remove(*name);
+            choice.turn(&mut next, true);
+        } else if let Some(own) = next.custom_flags.get_mut(*name) {
+            // The user had already put this one above the switch by hand.
+            *own = value;
+        } else {
+            off.push(choice);
         }
     }
-    if added == 0 {
-        return Err("JSON object contained no flag keys.".to_string());
+    // Last, because a switch that writes several flags is only on when none of them disagrees.
+    for choice in off {
+        choice.turn(&mut next, false);
     }
-    Ok(added)
+    if let Some(limit) = custom.remove(FRAME_LIMIT) {
+        next.custom_flags.entry(FRAME_LIMIT.to_owned()).and_modify(|own| *own = limit);
+    }
+    next.custom_flags.extend(custom);
+
+    let now = wanted(&next, None);
+    let taken = given.iter().filter(|(name, value)| same(value, now.get(*name).unwrap_or(&Value::Bool(false)))).count();
+    if taken == 0 {
+        return Err("The frame limit and the switches on this page set these flags, so change them there".to_owned());
+    }
+    *cfg = next;
+    Ok(taken)
 }
 
+fn read_pasted(raw: &str) -> Result<Flags, String> {
+    let text = raw.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Err("Paste some FastFlags first".to_owned());
+    }
+    let Value::Object(all) = serde_json::from_str(text).map_err(|e| format!("This is not valid JSON: {e}"))? else {
+        return Err(r#"FastFlags look like this: {"FFlagExample": true, "DFIntExample": 120}"#.to_owned());
+    };
+    let flags: Flags = all.into_iter().map(|(name, value)| (name.trim().to_owned(), value)).filter(|(name, _)| !name.is_empty()).collect();
+    if flags.is_empty() {
+        return Err("There are no FastFlags in this text".to_owned());
+    }
+    Ok(flags)
+}
+
+/// Lists on the internet often have every value as text, and Roblox reads `"True"` like `true`.
+fn same(given: &Value, value: &Value) -> bool {
+    given == value || given.as_str().is_some_and(|text| parse_flag_value(text) == *value)
+}
+
+/// What this app would write into an empty folder.
 pub fn export_effective_flags_json(cfg: &FastFlagsConfig, target_fps: Option<u32>) -> String {
-    let map = build_client_app_settings(cfg, target_fps, None, &[]);
-    serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+    format!("{:#}", json!(wanted(cfg, target_fps)))
 }
 
-pub fn sync_to_version_dir(
-    version_dir: &Path,
-    cfg: &FastFlagsConfig,
-    target_fps: Option<u32>,
-    removed_keys: &[&str],
-) -> Result<(), String> {
-    let cs_dir = version_dir.join("ClientSettings");
-    let cs_file = cs_dir.join("ClientAppSettings.json");
+// ---------------------------------------------------------------- Roblox's file
 
-    let existing = if let Ok(text) = fs::read_to_string(&cs_file) {
-        serde_json::from_str::<Map<String, Value>>(&text).ok()
-    } else {
-        None
-    };
-
-    let updated = build_client_app_settings(cfg, target_fps, existing.as_ref(), removed_keys);
-    if updated.is_empty() {
-        if cs_file.exists() {
-            let _ = fs::remove_file(&cs_file);
-        }
-    } else {
-        fs::create_dir_all(&cs_dir).map_err(|e| e.to_string())?;
-        let text = serde_json::to_string_pretty(&Value::Object(updated))
-            .map_err(|e| e.to_string())?;
-        fs::write(&cs_file, text).map_err(|e| e.to_string())?;
+/// Brings the file in a version folder up to date. `removed` names flags that were ours until now.
+/// Default choices without a frame limit take everything of ours out again.
+pub fn sync_to_version_dir(dir: &Path, cfg: &FastFlagsConfig, target_fps: Option<u32>, removed: &[&str]) -> Result<(), String> {
+    let file = dir.join("ClientSettings").join("ClientAppSettings.json");
+    let old = read(&file);
+    let new = merged(old.as_ref().map(flags_in).unwrap_or_default(), cfg, target_fps, removed);
+    if new.is_empty() {
+        // Nothing to say is the same as no file, so one that stays does no harm.
+        let _ = fs::remove_file(&file);
+        return Ok(());
     }
-    Ok(())
+    let new = json!(new);
+    // This runs before every game, and hardly ever with news.
+    if old.as_ref() == Some(&new) { Ok(()) } else { write(&file, &new) }
 }
 
-pub fn sync_client_fastflags(
-    cfg: &FastFlagsConfig,
-    target_fps: Option<u32>,
-    removed_keys: &[&str],
-) -> Result<(), String> {
-    let player = find_player()
-        .ok_or_else(|| "Roblox is not installed. Install it once from roblox.com first.".to_string())?;
-    let version_dir = player
-        .parent()
-        .ok_or_else(|| "Could not determine Roblox version directory".to_string())?;
-    sync_to_version_dir(version_dir, cfg, target_fps, removed_keys)
-}
-
-pub fn sync_saved_fastflags_before_launch() -> Result<(), String> {
-    let cfg = load_fastflags();
-    let settings = load_settings();
-    sync_client_fastflags(&cfg, settings.target_fps, &[])
+/// Writes the flags for the next start of Roblox, and of Studio when the user wants them there.
+pub fn sync_client_fastflags(cfg: &FastFlagsConfig, target_fps: Option<u32>, removed: &[&str]) -> Result<(), String> {
+    if DEMO {
+        return Ok(());
+    }
+    // Studio first: a PC may have only that one.
+    if load_settings().studio.fastflags {
+        studio::follow_flags(cfg, removed)?;
+    }
+    let player = find_player();
+    let dir = player.as_deref().and_then(Path::parent).ok_or("Roblox is not on this PC yet, install it once from roblox.com")?;
+    sync_to_version_dir(dir, cfg, target_fps, removed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn flags(v: Value) -> Flags {
+        flags_in(&v)
+    }
+
+    fn custom(v: Value) -> FastFlagsConfig {
+        FastFlagsConfig { custom_flags: flags(v), ..Default::default() }
+    }
+
+    fn with(on: &[Switch]) -> FastFlagsConfig {
+        FastFlagsConfig { switches: Switch::ALL.map(|s| on.contains(&s)), ..Default::default() }
+    }
+
+    fn vulkan() -> FastFlagsConfig {
+        FastFlagsConfig { renderer: Renderer::Vulkan, ..Default::default() }
+    }
+
+    fn max_fps() -> FastFlagsConfig {
+        let mut cfg = FastFlagsConfig::default();
+        cfg.choose_speed();
+        cfg
+    }
+
     #[test]
-    fn parses_flag_value_types() {
-        assert_eq!(parse_flag_value("true"), Value::Bool(true));
-        assert_eq!(parse_flag_value(" FALSE "), Value::Bool(false));
-        assert_eq!(parse_flag_value("240"), Value::from(240));
-        assert_eq!(parse_flag_value("-5"), Value::from(-5));
-        assert_eq!(parse_flag_value("hello"), Value::String("hello".to_string()));
+    fn lists_have_the_right_labels() {
+        assert_eq!(Renderer::ALL.map(Renderer::label), ["Automatic (Default)", "Direct3D 11", "Vulkan", "OpenGL"]);
         assert_eq!(
-            parse_flag_value("\"quoted\""),
-            Value::String("quoted".to_string())
+            Lighting::ALL.map(Lighting::label),
+            ["Game Default", "Voxel (Fastest)", "ShadowMap (Balanced)", "Future (High Quality)"]
+        );
+        assert_eq!(
+            Switch::ALL.map(Switch::label),
+            [
+                "Disable player & world shadows", "Low texture quality", "Disable post-processing (bloom/blur)",
+                "Disable 3D grass", "Disable telemetry",
+            ]
         );
     }
 
     #[test]
-    fn builds_and_removes_builtin_flags_while_keeping_unrelated() {
-        let mut existing = Map::new();
-        existing.insert("FStringThirdPartyFlag".to_string(), Value::from("keep"));
-        existing.insert("FIntRenderShadowIntensity".to_string(), Value::from(0));
-
-        let mut cfg = FastFlagsConfig::default();
-        cfg.renderer = RendererMode::Vulkan;
-        cfg.disable_telemetry = true;
-        cfg.custom_flags
-            .insert("FFlagCustomFlag".to_string(), Value::Bool(true));
-
-        let out = build_client_app_settings(&cfg, Some(144), Some(&existing), &[]);
-        assert_eq!(out.get("FStringThirdPartyFlag"), Some(&Value::from("keep")));
-        assert_eq!(out.get("FIntRenderShadowIntensity"), None);
-        assert_eq!(out.get("DFIntTaskSchedulerTargetFps"), Some(&Value::from(144)));
-        assert_eq!(
-            out.get("FFlagDebugGraphicsPreferVulkan"),
-            Some(&Value::Bool(true))
-        );
-        assert_eq!(
-            out.get("FFlagDebugDisableTelemetryV2"),
-            Some(&Value::Bool(true))
-        );
-        assert_eq!(out.get("FFlagCustomFlag"), Some(&Value::Bool(true)));
+    fn presets_keep_the_flags_of_the_user() {
+        let mut cfg = custom(json!({ "FFlagMine": true }));
+        cfg.choose_speed();
+        assert_eq!(cfg, FastFlagsConfig { custom_flags: flags(json!({ "FFlagMine": true })), ..max_fps() });
+        assert_eq!(cfg.switches, [true; 5]);
+        assert_eq!((cfg.renderer, cfg.lighting), (Renderer::D3D11, Lighting::Voxel));
+        cfg.choose_looks();
+        let quality = FastFlagsConfig { lighting: Lighting::Future, custom_flags: flags(json!({ "FFlagMine": true })), ..with(&[Switch::Telemetry]) };
+        assert_eq!(cfg, quality);
     }
 
     #[test]
-    fn import_custom_flags_json_merges_valid_object() {
-        let mut cfg = FastFlagsConfig::default();
-        let count = import_custom_flags_json(
-            r#"{"FFlagA": true, "DFIntB": 120, "FStringC": "abc"}"#,
-            &mut cfg,
-        )
-        .expect("import valid json");
-        assert_eq!(count, 3);
-        assert_eq!(cfg.custom_flags.get("DFIntB"), Some(&Value::from(120)));
+    fn saved_choices_come_back() {
+        let mut cfg = custom(json!({ "A": null, "B": "x", "C": [1, 2], "D": { "e": 1.5 }, "E": -3 }));
+        assert_eq!(FastFlagsConfig::from_json(&cfg.to_json()), cfg);
+        cfg.choose_speed();
+        for (renderer, lighting) in Renderer::ALL.into_iter().zip(Lighting::ALL) {
+            (cfg.renderer, cfg.lighting) = (renderer, lighting);
+            let text = format!("{:#}", cfg.to_json());
+            assert_eq!(FastFlagsConfig::from_json(&serde_json::from_str(&text).unwrap()), cfg);
+        }
+        assert_eq!(cfg.to_json().as_object().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_file_from_before_is_understood() {
+        let text = r#"{
+            "custom_flags": { "DFIntExample": 120, "FFlagExample": true },
+            "disable_grass": false, "disable_post_fx": false, "disable_shadows": true, "disable_telemetry": true,
+            "lighting": "voxel", "low_quality_textures": false, "renderer": "d3d11"
+        }"#;
+        let want = FastFlagsConfig {
+            renderer: Renderer::D3D11,
+            lighting: Lighting::Voxel,
+            custom_flags: flags(json!({ "DFIntExample": 120, "FFlagExample": true })),
+            ..with(&[Switch::Shadows, Switch::Telemetry])
+        };
+        assert_eq!(FastFlagsConfig::from_json(&serde_json::from_str(text).unwrap()), want);
+    }
+
+    #[test]
+    fn whatever_is_wrong_in_our_file_is_the_default() {
+        for v in [json!(null), json!([]), json!({}), json!(5), json!({ "custom_flags": [1] }), json!({ "more": 1 })] {
+            assert_eq!(FastFlagsConfig::from_json(&v), FastFlagsConfig::default(), "{v}");
+        }
+        assert_eq!(FastFlagsConfig::from_json(&json!({ "renderer": "vulkan" })), vulkan());
+        for word in [json!("Vulkan"), json!("metal"), json!(3)] {
+            assert_eq!(FastFlagsConfig::from_json(&json!({ "renderer": word })), FastFlagsConfig::default(), "{word}");
+        }
+        let half = FastFlagsConfig::from_json(&json!({ "lighting": "shadow_map", "disable_grass": "yes" }));
+        assert_eq!(half, FastFlagsConfig { lighting: Lighting::ShadowMap, ..Default::default() });
+    }
+
+    #[test]
+    fn typed_values_get_the_right_type() {
+        let cases = [
+            ("true", json!(true)),
+            (" TRUE ", json!(true)),
+            (" FALSE ", json!(false)),
+            ("Null", json!(null)),
+            ("240", json!(240)),
+            ("-5", json!(-5)),
+            ("+5", json!(5)),
+            ("005", json!(5)),
+            ("1.5", json!(1.5)),
+            (".5", json!(0.5)),
+            ("1e3", json!(1000.0)),
+            ("9223372036854775807", json!(i64::MAX)),
+            ("9223372036854775808", json!(9.223372036854776e18)),
+            ("1e999", json!("1e999")),
+            ("hello", json!("hello")),
+            (r#""quoted""#, json!("quoted")),
+            (r#""240""#, json!("240")),
+            (r#""a\nb""#, json!("a\nb")),
+            (r#""open"#, json!(r#""open"#)),
+            ("inf", json!("inf")),
+            ("NaN", json!("NaN")),
+            ("0x10", json!("0x10")),
+            ("1_000", json!("1_000")),
+            ("1,5", json!("1,5")),
+            (" 12 34 ", json!("12 34")),
+            (r#"{"a":1}"#, json!(r#"{"a":1}"#)),
+            ("[1]", json!("[1]")),
+            ("   ", json!("")),
+        ];
+        for (typed, value) in cases {
+            assert_eq!(parse_flag_value(typed), value, "{typed}");
+        }
+    }
+
+    #[test]
+    fn values_are_shown_plainly() {
+        let cases = [
+            (json!(true), "true"),
+            (json!(240), "240"),
+            (json!(1000.0), "1000.0"),
+            (json!("hello"), "hello"),
+            (json!("240"), "240"),
+            (json!(""), ""),
+            (json!(null), "null"),
+            (json!({ "a": [1, 2] }), r#"{"a":[1,2]}"#),
+        ];
+        for (value, shown) in cases {
+            assert_eq!(format_flag_value(&value), shown);
+        }
+    }
+
+    #[test]
+    fn every_choice_writes_its_flags() {
+        let all = wanted(&max_fps(), Some(240));
+        let want = json!({
+            "DFIntTaskSchedulerTargetFps": 240,
+            "FFlagDebugGraphicsPreferD3D11": true,
+            "FFlagDebugForceVoxel": true,
+            "FIntRenderShadowIntensity": 0,
+            "DFFlagTextureQualityOverrideEnabled": true,
+            "DFIntTextureQualityOverride": 0,
+            "FFlagDisablePostFx": true,
+            "FIntFRMMinGrassDistance": 0,
+            "FIntFRMMaxGrassDistance": 0,
+            "FFlagDebugDisableTelemetryV2": true,
+            "FFlagDebugDisableTelemetryEventIngest": true,
+            "FFlagDebugDisableTelemetryPoint": true,
+            "FFlagDebugDisableTelemetryCounter": true,
+        });
+        assert_eq!(all, flags(want));
+        let one = |cfg: FastFlagsConfig| wanted(&cfg, None).into_keys().collect::<Vec<_>>().join(",");
+        assert_eq!(Renderer::ALL.map(|renderer| one(FastFlagsConfig { renderer, ..Default::default() })), [
+            "",
+            "FFlagDebugGraphicsPreferD3D11",
+            "FFlagDebugGraphicsPreferVulkan",
+            "FFlagDebugGraphicsPreferOpenGL"
+        ]);
+        assert_eq!(Lighting::ALL.map(|lighting| one(FastFlagsConfig { lighting, ..Default::default() })), [
+            "",
+            "FFlagDebugForceVoxel",
+            "FFlagDebugForceShadowMap",
+            "FFlagDebugForceFutureIsBrightPhase3"
+        ]);
+    }
+
+    #[test]
+    fn only_our_own_flags_change_in_the_file_of_roblox() {
+        let none = FastFlagsConfig::default;
+        let telemetry = FastFlagsConfig { switches: with(&[Switch::Telemetry]).switches, renderer: Renderer::Vulkan, ..custom(json!({ "FFlagCustomFlag": true })) };
+        let cases: [(Value, FastFlagsConfig, Option<u32>, &[&str], Value); 11] = [
+            (json!({}), none(), None, &[], json!({})),
+            (json!({}), vulkan(), Some(144), &[], json!({ "DFIntTaskSchedulerTargetFps": 144, "FFlagDebugGraphicsPreferVulkan": true })),
+            (
+                json!({ "FStringThirdPartyFlag": "keep", "FIntRenderShadowIntensity": 0 }),
+                telemetry,
+                Some(144),
+                &[],
+                json!({
+                    "FStringThirdPartyFlag": "keep",
+                    "DFIntTaskSchedulerTargetFps": 144,
+                    "FFlagDebugGraphicsPreferVulkan": true,
+                    "FFlagDebugDisableTelemetryV2": true,
+                    "FFlagDebugDisableTelemetryEventIngest": true,
+                    "FFlagDebugDisableTelemetryPoint": true,
+                    "FFlagDebugDisableTelemetryCounter": true,
+                    "FFlagCustomFlag": true,
+                }),
+            ),
+            (json!({ "FIntRenderShadowIntensity": 0 }), none(), None, &[], json!({})),
+            (json!({ "DFIntTaskSchedulerTargetFps": 240 }), none(), None, &[], json!({})),
+            (json!({ "FFlagMine": true, "Other": 1 }), none(), None, &["FFlagMine"], json!({ "Other": 1 })),
+            (json!({ "FFlagMine": true }), none(), None, &[], json!({ "FFlagMine": true })),
+            (json!({ "FFlagMine": true }), custom(json!({ "FFlagMine": false })), None, &["FFlagMine"], json!({ "FFlagMine": false })),
+            (json!({}), custom(json!({ "DFIntTaskSchedulerTargetFps": 30 })), Some(144), &[], json!({ "DFIntTaskSchedulerTargetFps": 30 })),
+            (json!({}), custom(json!({ " FFlagX ": true, "  ": 1 })), None, &[], json!({ "FFlagX": true })),
+            (json!({}), with(&[Switch::Shadows]), None, &[], json!({ "FIntRenderShadowIntensity": 0 })),
+        ];
+        for (before, cfg, fps, removed, after) in cases {
+            let once = merged(flags(before.clone()), &cfg, fps, removed);
+            assert_eq!(once, flags(after), "{before}");
+            assert_eq!(merged(once.clone(), &cfg, fps, removed), once, "{before}, a second time");
+        }
+    }
+
+    #[test]
+    fn the_file_comes_and_goes_with_the_flags() {
+        let dir = std::env::temp_dir().join(format!("dxm_fastflags_{}", std::process::id()));
+        let file = dir.join("ClientSettings").join("ClientAppSettings.json");
+        let sync = |cfg: &FastFlagsConfig, fps| sync_to_version_dir(&dir, cfg, fps, &[]).unwrap();
+        sync(&FastFlagsConfig::default(), None);
+        assert!(!dir.exists(), "nothing to write, so no folder either");
+
+        sync(&vulkan(), Some(144));
+        assert_eq!(read(&file), Some(json!({ "DFIntTaskSchedulerTargetFps": 144, "FFlagDebugGraphicsPreferVulkan": true })));
+        // The same again leaves the file alone: its odd layout survives.
+        fs::write(&file, "\u{feff}{\"FFlagDebugGraphicsPreferVulkan\":true,  \"Other\":1}").unwrap();
+        sync(&vulkan(), None);
+        assert!(fs::read_to_string(&file).unwrap().contains(",  "));
+        sync(&FastFlagsConfig::default(), None);
+        assert_eq!(read(&file), Some(json!({ "Other": 1 })));
+
+        for broken in ["broken", "[1]", "{}"] {
+            fs::write(&file, broken).unwrap();
+            sync(&FastFlagsConfig::default(), None);
+            assert!(!file.exists(), "{broken}");
+            fs::write(&file, broken).unwrap();
+            sync(&vulkan(), None);
+            assert_eq!(read(&file), Some(json!({ "FFlagDebugGraphicsPreferVulkan": true })), "{broken}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        // A file where the folder should be.
+        fs::write(&dir, b"x").unwrap();
+        assert!(sync_to_version_dir(&dir, &vulkan(), None, &[]).is_err());
+        fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_flags_become_custom_flags() {
+        let mut cfg = custom(json!({ "DFIntB": 1, "Old": 1 }));
+        let text = r#"{"FFlagA": true, "DFIntB": 120, "FStringC": "abc"}"#;
+        for _ in 0..2 {
+            assert_eq!(import_custom_flags_json(text, &mut cfg), Ok(3));
+            assert_eq!(cfg, custom(json!({ "FFlagA": true, "DFIntB": 120, "FStringC": "abc", "Old": 1 })));
+        }
+        let fresh = |text: &str| {
+            let mut cfg = FastFlagsConfig::default();
+            (import_custom_flags_json(text, &mut cfg), cfg.custom_flags)
+        };
+        assert_eq!(fresh(r#" {"  FFlagA ": 1, "": 2} "#), (Ok(1), flags(json!({ "FFlagA": 1 }))));
+        assert_eq!(fresh(r#"{"FFlagA": {"x": 1}}"#), (Ok(1), flags(json!({ "FFlagA": { "x": 1 } }))));
+    }
+
+    #[test]
+    fn what_cannot_be_imported_changes_nothing() {
+        let cases = [
+            ("", "Paste"),
+            ("   ", "Paste"),
+            (r#"{"FFlagA": }"#, "line 1 column 12"),
+            ("[1]", "look like this"),
+            ("5", "look like this"),
+            (r#""x""#, "look like this"),
+            ("null", "look like this"),
+            ("{}", "no FastFlags"),
+            (r#"{" ": 1}"#, "no FastFlags"),
+            (r#"{"DFIntTaskSchedulerTargetFps": 144}"#, "frame limit"),
+            (r#"{"FIntRenderShadowIntensity": 50}"#, "switches"),
+        ];
+        for (text, words) in cases {
+            let mut cfg = max_fps();
+            let error = import_custom_flags_json(text, &mut cfg).unwrap_err();
+            assert!(error.contains(words), "{text}: {error}");
+            assert_eq!(cfg, max_fps(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_exported_file_gives_back_the_same_switches() {
+        let mut quality = custom(json!({ "FFlagMine": true, "FStringMine": "x" }));
+        quality.choose_looks();
+        let single = CHOICES.iter().map(|(_, _, choice)| {
+            let mut cfg = FastFlagsConfig::default();
+            choice.turn(&mut cfg, true);
+            cfg
+        });
+        for cfg in single.chain([max_fps(), quality]) {
+            let mut back = FastFlagsConfig::default();
+            let taken = import_custom_flags_json(&export_effective_flags_json(&cfg, Some(144)), &mut back);
+            assert_eq!(taken, Ok(wanted(&cfg, None).len()));
+            assert_eq!(back, cfg);
+            // Once more on top of itself.
+            import_custom_flags_json(&export_effective_flags_json(&cfg, None), &mut back).unwrap();
+            assert_eq!(back, cfg);
+            // The switches still work afterwards.
+            let mine = cfg.custom_flags.clone();
+            (back.renderer, back.lighting) = Default::default();
+            CHOICES.iter().for_each(|(_, _, choice)| choice.turn(&mut back, false));
+            assert_eq!(wanted(&back, None), mine);
+        }
+    }
+
+    #[test]
+    fn pasted_flags_move_the_switches_they_belong_to() {
+        let import = |mut cfg: FastFlagsConfig, v: Value| {
+            let taken = import_custom_flags_json(&v.to_string(), &mut cfg).unwrap();
+            (taken, cfg)
+        };
+        // Text is as good as the real thing.
+        let grass = with(&[Switch::Grass, Switch::PostFx]);
+        let text = json!({ "FIntFRMMinGrassDistance": "0", "FIntFRMMaxGrassDistance": 0, "FFlagDisablePostFx": "True" });
+        assert_eq!(import(Default::default(), text), (3, grass));
+        // A list has one answer, whatever it was before.
+        assert_eq!(import(vulkan(), json!({ "FFlagDebugGraphicsPreferOpenGL": true })).1.renderer, Renderer::OpenGL);
+        assert_eq!(import(vulkan(), json!({ "FFlagDebugGraphicsPreferVulkan": false })), (1, Default::default()));
+        assert_eq!(import(vulkan(), json!({ "FFlagDebugGraphicsPreferOpenGL": false })), (1, vulkan()));
+        // A custom flag that had been above the switch makes way for it.
+        let both = json!({ "FFlagDebugGraphicsPreferVulkan": true });
+        assert_eq!(import(custom(both.clone()), both), (1, vulkan()));
+        // No switch gives quality 3, so neither of the two is in effect.
+        let sharp = json!({ "DFFlagTextureQualityOverrideEnabled": true, "DFIntTextureQualityOverride": 3, "FFlagMine": true });
+        assert_eq!(import(Default::default(), sharp.clone()), (1, custom(json!({ "FFlagMine": true }))));
+        assert!(!*import(max_fps(), sharp).1.switch(Switch::Textures));
+        // What the user had put above a switch by hand is still theirs.
+        let above = custom(json!({ "FIntRenderShadowIntensity": 50, "DFIntTaskSchedulerTargetFps": 30 }));
+        let by_hand = FastFlagsConfig { custom_flags: above.custom_flags, ..with(&[Switch::Shadows]) };
+        assert_eq!(import(by_hand.clone(), json!(wanted(&by_hand, None))), (2, by_hand));
+    }
+
+    #[test]
+    fn exported_text_is_sorted_and_easy_to_read() {
+        assert_eq!(export_effective_flags_json(&FastFlagsConfig::default(), None), "{}");
+        let cfg = FastFlagsConfig { renderer: Renderer::Vulkan, ..custom(json!({ " Zed ": 1, "Abc": "x" })) };
+        let want = "{\n  \"Abc\": \"x\",\n  \"DFIntTaskSchedulerTargetFps\": 60,\n  \"FFlagDebugGraphicsPreferVulkan\": true,\n  \"Zed\": 1\n}";
+        assert_eq!(export_effective_flags_json(&cfg, Some(60)), want);
     }
 }

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Remote image pipeline: disk cache -> worker pool -> downscaled GPU texture.
 //!
 //! The stock egui loaders keep the encoded bytes, the decoded pixels *and* the texture of every
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
-use crate::api::agent;
+use crate::api::WEB;
 use crate::auth::data_dir;
 
 /// Mostly waiting: the CDN takes 0.4 to 1 s to answer, so throughput comes from asking in parallel.
@@ -313,9 +316,9 @@ fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
     if let Some(bytes) = cached.as_ref().and_then(|p| fs::read(p).ok()).filter(|b| !b.is_empty()) {
         return Some(bytes);
     }
-    let resp = match agent().get(url).call() {
+    let resp = match WEB.get(url).call() {
         // No answer at all is worth a second go right away; a refusal is not.
-        Err(ureq::Error::Transport(_)) => agent().get(url).call().ok()?,
+        Err(ureq::Error::Transport(_)) => WEB.get(url).call().ok()?,
         other => other.ok()?,
     };
     let mut bytes = Vec::new();

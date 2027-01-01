@@ -1,13 +1,18 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Everything around the pages: loading screen, top bar, search, account menu and status pill.
 
+use std::mem::{discriminant, Discriminant};
 use std::time::Duration;
 
-use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::api::format_commas;
 use crate::app::DxmApp;
-use crate::theme::{bold, pal, BLUE, GREEN, ORANGE, RED};
-use crate::types::{Action, BgMode, Page};
+use crate::telemetry::panel;
+use crate::theme::{bold, pal, Palette, BLUE, GREEN, ORANGE, RED};
+use crate::types::{Action, Background, Page};
 use crate::layout::Tab;
 use crate::ui::customize::tab_icon;
 use crate::ui::frame::{drag_area, FRAME_H};
@@ -27,9 +32,13 @@ const BOOT_LEAVE: f64 = 0.3;
 #[derive(Default)]
 pub struct Shell {
     pub search_open: bool,
+    /// The search field was opened and doesn't have the keyboard yet.
+    search_waits: bool,
     boot: Boot,
     page: Option<(PageKey, f64)>,
     lens: Option<(usize, f32, f64)>,
+    /// The menu under the picture shows how much of the PC the app uses.
+    performance: bool,
     status: (String, f64),
 }
 
@@ -46,23 +55,17 @@ enum Boot {
     Done,
 }
 
-pub type PageKey = (u8, u64);
+/// Tells pages apart. Two games are two pages, and so are two charts.
+pub type PageKey = (Discriminant<Page>, u64);
 
 fn page_key(page: &Page, chart: usize) -> PageKey {
-    match page {
-        Page::Home => (0, 0),
-        Page::Charts => (1, chart as u64),
-        Page::Search => (2, 0),
-        Page::Game(g) => (3, g.universe_id),
-        Page::Friend(u) => (4, u.id),
-        Page::AddFriend => (5, 0),
-        Page::Profile => (6, 0),
-        Page::Avatar => (7, 0),
-        Page::Notifications => (8, 0),
-        Page::Settings => (9, 0),
-        Page::Login => (10, 0),
-        Page::Robux => (11, 0),
-    }
+    let which = match page {
+        Page::Game(game) => game.universe,
+        Page::Friend(user) => user.id,
+        Page::Charts => chart as u64,
+        _ => 0,
+    };
+    (discriminant(page), which)
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -76,7 +79,7 @@ fn ease_back(t: f32) -> f32 {
 }
 
 /// Slides a block up into place, `step` blocks after the first.
-pub fn arrive<R>(ui: &mut egui::Ui, step: usize, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub fn arrive<R>(ui: &mut Ui, step: usize, add: impl FnOnce(&mut Ui) -> R) -> R {
     let since: f64 = ui.data(|d| d.get_temp(egui::Id::NULL.with("page_since"))).unwrap_or(-10.0);
     let t = ((ui.input(|i| i.time) - since) as f32 - step.min(6) as f32 * 0.045) / 0.32;
     if t >= 1.0 {
@@ -104,7 +107,7 @@ impl DxmApp {
     }
 
     /// Remembers when the current page was opened, which is what `arrive` counts from.
-    pub fn track_page(&mut self, ui: &egui::Ui) {
+    pub fn track_page(&mut self, ui: &Ui) {
         let key = self.page_key();
         let now = ui.input(|i| i.time);
         let since = match self.shell.page {
@@ -115,44 +118,34 @@ impl DxmApp {
         ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("page_since"), since));
     }
 
-    /// Waves, a solid colour, or the user's own picture.
+    /// A plain colour, on it a picture if there is one: the waves, or the user's own. Their own gets a
+    /// veil, so that text stays readable on it.
     pub fn paint_app_background(&self, ctx: &egui::Context) {
-        let screen = ctx.input(|i| i.content_rect());
-        if !screen.is_positive() {
+        let area = ctx.content_rect();
+        if !area.is_positive() {
             return;
         }
-        let p = pal_ctx(ctx);
-        let painter = ctx.layer_painter(egui::LayerId::background());
-        match self.settings.bg_mode {
-            BgMode::SolidColor => {
-                let [r, g, b] = self.settings.bg_color;
-                painter.rect_filled(screen, 0.0, Color32::from_rgb(r, g, b));
-            }
-            BgMode::ThemeDefault if self.settings.dark => {
-                let wall = &skin(ctx).wall;
-                painter.image(wall.id(), screen, glass::cover_uv(wall.size_vec2(), screen), Color32::WHITE);
-            }
-            BgMode::ThemeDefault => {
-                painter.rect_filled(screen, 0.0, p.bg);
-            }
-            BgMode::Wallpaper => {
-                painter.rect_filled(screen, 0.0, crate::theme::Palette::of(self.settings.dark).bg);
-                if let Some((_, tex)) = &self.wallpaper_tex {
-                    painter.image(tex.id(), screen, glass::cover_uv(tex.size_vec2(), screen), Color32::WHITE);
-                    let shade = if self.settings.dark {
-                        Color32::from_rgb(12, 14, 19)
-                    } else {
-                        Color32::from_rgb(248, 250, 252)
-                    };
-                    painter.rect_filled(screen, 0.0, shade.gamma_multiply(self.settings.bg_overlay.clamp(0.0, 0.85)));
-                }
-            }
+        let dark = ctx.global_style().visuals.dark_mode;
+        let waves = skin(ctx).wall.clone();
+        let (own, veil) = (self.settings.style.back.color, self.settings.style.back.dim.clamp(0.0, 0.85));
+        let (colour, picture, veil) = match self.settings.style.back.shows {
+            Background::Color => (Color32::from_rgb(own[0], own[1], own[2]), None, 0.0),
+            Background::Waves => (Palette::of(dark).page, dark.then_some(&waves), 0.0),
+            Background::Picture => (Palette::of(dark).page, self.wallpaper.picture(), veil),
+        };
+        let under = ctx.layer_painter(egui::LayerId::background());
+        under.rect_filled(area, 0.0, colour);
+        let Some(picture) = picture else { return };
+        under.image(picture.id(), area, glass::cover_uv(picture.size_vec2(), area), Color32::WHITE);
+        if veil > 0.0 {
+            let tint = if dark { Color32::from_rgb(12, 14, 19) } else { Color32::from_rgb(248, 250, 252) };
+            under.rect_filled(area, 0.0, tint.gamma_multiply(veil));
         }
     }
 
     /// The loading screen from the bio page: a ring that fills as things arrive, and one tile per
     /// thing that lights up. Returns false once the app itself should be drawn.
-    pub fn boot_screen(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn boot_screen(&mut self, ui: &mut Ui) -> bool {
         let now = ui.input(|i| i.time);
         if self.cookie.is_none() {
             self.shell.boot = Boot::Done;
@@ -217,28 +210,28 @@ impl DxmApp {
             let _ = ctx.try_load_texture(url, egui::TextureOptions::default(), hint);
         };
         for g in self.favs.iter().take(8).chain(self.recent.iter().take(9)) {
-            want(self.icon.get(&g.universe_id), 132.0, 132.0);
+            want(self.covers.icon.get(&g.universe), 132.0, 132.0);
         }
         for f in self.friends.iter().take(12) {
-            want(Some(&f.headshot), 68.0, 68.0);
+            want(Some(&f.face), 68.0, 68.0);
         }
         if let Some(me) = &self.me {
-            want(Some(&me.user.headshot), 68.0, 68.0);
-            want(Some(&me.avatar), 230.0, 230.0);
+            want(Some(&me.player.face), 68.0, 68.0);
+            want(Some(&me.body), 230.0, 230.0);
         }
         if let Some(g) = self.recent.first() {
-            want(self.wide.get(&g.universe_id), 720.0, 236.0);
+            want(self.covers.wide.get(&g.universe), 720.0, 236.0);
         }
     }
 
-    pub fn top_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) -> crate::telemetry::TelemetryActions {
+    pub fn top_bar(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let full = ui.max_rect();
         if !self.settings.native_frame {
             drag_area(ui, full, "bar");
         }
         let bar = Rect::from_center_size(full.center(), vec2(full.width().min(PAGE_W + 40.0) - 40.0, 54.0));
-        let wide = bar.width() >= 1040.0;
+        let wide = bar.width() >= 940.0;
 
         // Brand
         let brand = Rect::from_min_size(bar.min, vec2(if wide { 170.0 } else { 44.0 }, bar.height()));
@@ -256,7 +249,8 @@ impl DxmApp {
         }
 
         // Right side
-        let mut perf = crate::telemetry::TelemetryActions::default();
+        let in_bar = |tab| self.settings.layout.tabs.iter().any(|t| t.tab == tab && t.shown);
+        let (bell, robux) = (!in_bar(Tab::Alerts), wide && !in_bar(Tab::Robux));
         let right = Rect::from_min_max(pos2(bar.right() - 330.0, bar.top()), bar.max);
         let mut side = ui.new_child(
             egui::UiBuilder::new()
@@ -264,11 +258,18 @@ impl DxmApp {
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         side.spacing_mut().item_spacing.x = 8.0;
-        self.account_button(&mut side, acts);
-        if wide {
+        self.account_button(&mut side, robux, acts);
+        if robux {
             self.robux_pill(&mut side, acts);
         }
-        perf_actions(&mut perf, crate::telemetry::perf_button(&mut side, &mut self.settings));
+        if bell {
+            let open = self.page == Page::Notifications;
+            let button = pill_icon(&mut side, Icon::Bell, "Alerts", open);
+            self.unread_badge(&side, button.rect.center() + vec2(11.0, -11.0));
+            if button.clicked() {
+                acts.push(open_tab(Tab::Alerts));
+            }
+        }
         if icon_button(&mut side, Icon::Search, 38.0, "Search (Ctrl+K)").clicked() {
             self.shell.search_open = !self.shell.search_open;
         }
@@ -277,15 +278,13 @@ impl DxmApp {
             pos2(side.min_rect().left() - 12.0, bar.bottom()),
         );
         self.tabs(ui, bar, room, acts);
-        perf
     }
 
     /// The pill in the middle, with a lens that glides to the open page.
     /// It sits in the middle of the window when there is room for that, and drops its words when
     /// there is not.
-    fn tabs(&mut self, ui: &mut egui::Ui, bar: Rect, room: Rect, acts: &mut Vec<Action>) {
+    fn tabs(&mut self, ui: &mut Ui, bar: Rect, room: Rect, acts: &mut Vec<Action>) {
         let p = pal(ui);
-        let unread = self.notification_history.iter().filter(|n| !n.read).count();
         let tabs: Vec<(Tab, Icon, String)> = self
             .settings
             .layout
@@ -294,11 +293,16 @@ impl DxmApp {
             .filter(|t| t.shown)
             .map(|t| (t.tab, tab_icon(t.tab), t.text().to_owned()))
             .collect();
+        if tabs.is_empty() {
+            return;
+        }
         let here = match self.page {
             Page::Home => Some(Tab::Home),
             Page::Charts => Some(Tab::Charts),
             Page::AddFriend | Page::Friend(_) => Some(Tab::Friends),
             Page::Avatar => Some(Tab::Avatar),
+            Page::Shop => Some(Tab::Shop),
+            Page::Studio => Some(Tab::Studio),
             Page::Robux => Some(Tab::Robux),
             Page::Notifications => Some(Tab::Alerts),
             Page::Settings => Some(Tab::Settings),
@@ -307,15 +311,23 @@ impl DxmApp {
         let current = tabs.iter().position(|t| Some(t.0) == here);
         let n = tabs.len() as f32;
         let words = |t: &(Tab, Icon, String)| ui.painter().layout_no_wrap(t.2.clone(), bold(13.5), p.text).size().x;
-        let full_w = tabs.iter().map(words).fold(40.0, f32::max) + 38.0;
-        let wide = full_w * n + 10.0 <= room.width();
-        let tab_w = if wide { full_w } else { ((room.width() - 10.0) / n).clamp(30.0, 54.0) };
-        let w = tab_w * n + 10.0;
+        // Each tab is as wide as its word and icon. The space around them gives way first; the words
+        // go only when that is not enough.
+        let mut widths: Vec<f32> = tabs.iter().map(words).collect();
+        let spare = (room.width() - 10.0 - widths.iter().sum::<f32>()) / n;
+        let wide = spare >= 36.0;
+        if wide {
+            widths.iter_mut().for_each(|w| *w += spare.min(48.0));
+        } else {
+            widths.fill(((room.width() - 10.0) / n).clamp(30.0, 54.0));
+        }
+        let w = widths.iter().sum::<f32>() + 10.0;
         let center = bar.center().x.min(room.right() - w * 0.5).max(room.left() + w * 0.5);
         let pill = Rect::from_center_size(pos2(center, bar.center().y), vec2(w, 54.0));
         ui.painter().add(glass::bar_shape(ui.ctx(), &p, pill, 27));
         let tab = |i: f32| {
-            Rect::from_min_size(pill.min + vec2(5.0 + i * tab_w, 5.0), vec2(tab_w, 44.0))
+            let (x, w) = tab_span(&widths, i);
+            Rect::from_min_size(pill.min + vec2(5.0 + x, 5.0), vec2(w, 44.0))
         };
 
         if let Some(cur) = current {
@@ -335,7 +347,7 @@ impl DxmApp {
             } else {
                 x = cur as f32;
             }
-            ui.painter().rect_filled(tab(x), 22, p.selected_bg);
+            ui.painter().rect_filled(tab(x), 22, p.inside.chosen);
             ui.painter().rect_stroke(
                 tab(x),
                 22,
@@ -361,7 +373,7 @@ impl DxmApp {
             } else {
                 p.text.gamma_multiply(0.78)
             };
-            let color = if !p.liquid && current == Some(i) { BLUE } else { color };
+            let color = if !p.is_glass() && current == Some(i) { BLUE } else { color };
             let icon_at = if wide {
                 let font = bold(13.5);
                 let g = ui.painter().layout_no_wrap(label.clone(), font, color);
@@ -374,25 +386,21 @@ impl DxmApp {
             };
             paint_icon(ui, icon, icon_at, if wide { 20.0 } else { 23.0 }, color);
             if which == Tab::Alerts {
-                let c = if self.settings.notifications_silent { p.muted } else { ORANGE };
-                count_badge(ui, icon_at + vec2(9.0, -9.0), unread, c);
+                self.unread_badge(ui, icon_at + vec2(9.0, -9.0));
             }
             let resp = if wide { resp } else { resp.on_hover_text(label) };
             if resp.clicked() {
-                acts.push(match which {
-                    Tab::Home => Action::Go(Page::Home),
-                    Tab::Charts => Action::Go(Page::Charts),
-                    Tab::Friends => Action::OpenAddFriend,
-                    Tab::Avatar => Action::Go(Page::Avatar),
-                    Tab::Robux => Action::Go(Page::Robux),
-                    Tab::Alerts => Action::Go(Page::Notifications),
-                    Tab::Settings => Action::Go(Page::Settings),
-                });
+                acts.push(open_tab(which));
             }
         }
     }
 
-    fn robux_pill(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn unread_badge(&self, ui: &Ui, at: egui::Pos2) {
+        let unread = self.notices.iter().filter(|n| !n.read).count();
+        count_badge(ui, at, unread, if self.settings.silent { pal(ui).muted } else { ORANGE });
+    }
+
+    fn robux_pill(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
         let Some(me) = &self.me else { return };
         let (text, tip) = match me.robux {
             Some(v) => (format_commas(v), format!("{} Robux, click for prices", format_commas(v))),
@@ -418,73 +426,99 @@ impl DxmApp {
         }
     }
 
-    fn account_button(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    /// The user's picture, with the menu that has everything there is no room for in the bar.
+    /// `robux`: the balance stands next to it and leads to that page already.
+    fn account_button(&mut self, ui: &mut Ui, robux: bool, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Account"));
-        ui.painter().circle_filled(rect.center(), 20.0, p.widget_inactive);
-        match self.me.as_ref().map(|m| &m.user.headshot).filter(|h| !h.is_empty()) {
+        ui.painter().circle_filled(rect.center(), 20.0, p.inside.button);
+        match self.me.as_ref().map(|m| &m.player.face).filter(|h| !h.is_empty()) {
             Some(url) => paint_remote(ui, Some(url), rect, 20),
-            None => paint_icon(ui, Icon::User, rect.center(), 22.0, p.muted),
+            None => paint_icon(ui, Icon::Player, rect.center(), 22.0, p.muted),
         }
         let edge = Color32::from_white_alpha(if resp.hovered() { 130 } else { 50 });
         ui.painter().circle_stroke(rect.center(), 19.5, Stroke::new(1.0, edge));
 
         let mut toggle_theme = false;
-        egui::Popup::from_toggle_button_response(&resp)
+        let open = egui::Popup::from_toggle_button_response(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .gap(8.0)
             .show(|ui| {
+                if self.shell.performance {
+                    if menu_row(ui, Icon::Back, "Performance and limits", p.text) {
+                        self.shell.performance = false;
+                    }
+                    panel(ui, &mut self.settings.limits, acts);
+                    return;
+                }
                 ui.set_width(236.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let active = self.me.as_ref().map(|m| m.user.id);
-                for acc in &self.saved_accounts {
-                    let cur = Some(acc.id) == active;
+                let active = self.me.as_ref().map(|m| m.player.id);
+                for account in self.saved_accounts.iter().map(|saved| &saved.player) {
+                    let cur = Some(account.id) == active;
                     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &acc.name));
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &account.names.user));
                     if cur || r.hovered() {
-                        ui.painter().rect_filled(rect, 13, if cur { p.widget_inactive } else { p.hover_bg });
+                        ui.painter().rect_filled(rect, 13, if cur { p.inside.button } else { p.inside.hover });
                     }
                     let face = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(32.0));
-                    ui.painter().circle_filled(face.center(), 16.0, p.widget_inactive);
-                    paint_remote(ui, Some(&acc.headshot), face, 16);
+                    ui.painter().circle_filled(face.center(), 16.0, p.inside.button);
+                    paint_remote(ui, Some(&account.face), face, 16);
                     let at = pos2(face.right() + 10.0, rect.top() + 6.0);
-                    line(ui, at, &acc.display, bold(13.5), p.text, 140.0);
-                    let handle = format!("@{}", acc.name);
+                    line(ui, at, account.names.best(), bold(13.5), p.text, 140.0);
+                    let handle = format!("@{}", account.names.user);
                     line(ui, at + vec2(0.0, 18.0), &handle, FontId::proportional(11.5), p.muted, 140.0);
                     if cur {
                         paint_icon(ui, Icon::Check, pos2(rect.right() - 16.0, rect.center().y), 18.0, GREEN);
                     } else if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        acts.push(Action::SwitchAccount(acc.id));
+                        acts.push(Action::SwitchAccount(account.id));
                         ui.close();
                     }
                 }
-                let theme = if self.settings.dark { "Light mode" } else { "Dark mode" };
-                let items = [
-                    (Icon::Plus, "Add account", p.text),
-                    (Icon::User, "My profile", p.text),
-                    (Icon::Edit, "Customise", p.text),
-                    (Icon::Photo, theme, p.text),
-                    (Icon::Exit, "Sign out", RED),
-                ];
-                for (i, (icon, label, color)) in items.into_iter().enumerate() {
-                    if menu_row(ui, icon, label, color) {
-                        match i {
-                            0 => acts.push(Action::AddAccount),
-                            1 => acts.push(Action::Go(Page::Profile)),
-                            2 => acts.push(Action::Customize),
-                            3 => toggle_theme = true,
-                            _ => acts.push(Action::SignOut),
-                        }
+                let row = |ui: &mut Ui, icon, label: &str, color| {
+                    let clicked = menu_row(ui, icon, label, color);
+                    if clicked {
                         ui.close();
                     }
+                    clicked
+                };
+                if row(ui, Icon::Plus, "Add account", p.text) {
+                    acts.push(Action::SignIn);
+                }
+                menu_line(ui);
+                if row(ui, Icon::Player, "My profile", p.text) {
+                    acts.push(Action::Go(Page::Profile));
+                }
+                // The bell is always there, and the balance nearly always.
+                let here = |tab| tab != Tab::Alerts && !(robux && tab == Tab::Robux);
+                for item in self.settings.layout.tabs.iter().filter(|t| !t.shown && here(t.tab)) {
+                    if row(ui, tab_icon(item.tab), item.text(), p.text) {
+                        acts.push(open_tab(item.tab));
+                    }
+                }
+                menu_line(ui);
+                if menu_row(ui, Icon::Cpu, "Performance and limits", p.text) {
+                    self.shell.performance = true;
+                }
+                if row(ui, Icon::Edit, "Customise", p.text) {
+                    acts.push(Action::Customize);
+                }
+                let theme = if crate::theme::effective_dark_mode(&self.settings.style) { "Light mode" } else { "Dark mode" };
+                toggle_theme = row(ui, Icon::Photo, theme, p.text);
+                menu_line(ui);
+                if row(ui, Icon::Exit, "Sign out", RED) {
+                    acts.push(Action::SignOut);
                 }
             });
+        // Opened the next time, it begins with the menu again.
+        self.shell.performance &= open.is_some();
         if toggle_theme {
-            self.settings.dark = !self.settings.dark;
+            let dark = !crate::theme::effective_dark_mode(&self.settings.style);
+            crate::theme::switch_mode(&mut self.settings.style, dark);
             crate::auth::save_settings(&self.settings);
-            crate::theme::apply_theme(ui.ctx(), &self.settings);
+            crate::theme::apply_theme(ui.ctx(), &self.settings.style);
         }
     }
 
@@ -517,7 +551,7 @@ impl DxmApp {
                     egui::Shadow { offset: [0, 14], blur: 36, spread: 0, color: Color32::from_black_alpha(140) }
                         .as_shape(rect, 28)
                 );
-                ui.painter().rect_filled(rect, 28, p.window_bg);
+                ui.painter().rect_filled(rect, 28, p.popup);
                 ui.painter().add(glass::bar_shape(ui.ctx(), &p, rect, 28));
                 paint_icon(ui, Icon::Search, pos2(rect.left() + 28.0, rect.center().y), 21.0, p.muted);
                 let mut row = ui.new_child(
@@ -540,7 +574,11 @@ impl DxmApp {
                         .align(egui::Align2::LEFT_CENTER)
                         .hint_text("Search games, Place ID or link"),
                 );
-                if just_opened {
+                // Asking once is not enough: egui forgets it if the click that opened the field was so
+                // short that it began in this frame.
+                let typing = ui.memory(|m| m.has_focus(edit.id));
+                self.shell.search_waits = (self.shell.search_waits || just_opened) && !typing;
+                if self.shell.search_waits {
                     edit.request_focus();
                 }
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -578,34 +616,64 @@ impl DxmApp {
                 job.wrap.max_rows = 2;
                 let galley = ui.painter().layout_job(job);
                 let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(36.0, 22.0), Sense::hover());
-                ui.painter().rect_filled(rect, 20, p.window_bg);
+                ui.painter().rect_filled(rect, 20, p.popup);
                 ui.painter().add(glass::bar_shape(ui.ctx(), &p, rect, 20));
                 ui.painter().galley(rect.center() - galley.size() * 0.5, galley, p.text);
             });
     }
 }
 
-fn perf_actions(into: &mut crate::telemetry::TelemetryActions, got: crate::telemetry::TelemetryActions) {
-    into.settings_changed |= got.settings_changed;
-    into.trim_ram_requested |= got.trim_ram_requested;
+/// Left edge and width of tab `i`, or of the lens on its way between two tabs. It may be a little
+/// past either end.
+fn tab_span(widths: &[f32], i: f32) -> (f32, f32) {
+    let Some(last) = widths.len().checked_sub(1) else { return (0.0, 0.0) };
+    let left = |k: usize| widths[..k].iter().sum::<f32>();
+    let a = (i.floor().max(0.0) as usize).min(last.saturating_sub(1));
+    let b = (a + 1).min(last);
+    let t = i - a as f32;
+    (left(a) + (left(b) - left(a)) * t, widths[a] + (widths[b] - widths[a]) * t)
 }
 
-fn pal_ctx(ctx: &egui::Context) -> crate::theme::Palette {
-    crate::theme::Palette::of(ctx.global_style().visuals.dark_mode)
+fn open_tab(tab: Tab) -> Action {
+    Action::Go(match tab {
+        Tab::Friends => return Action::OpenAddFriend,
+        Tab::Home => Page::Home,
+        Tab::Charts => Page::Charts,
+        Tab::Avatar => Page::Avatar,
+        Tab::Shop => Page::Shop,
+        Tab::Studio => Page::Studio,
+        Tab::Robux => Page::Robux,
+        Tab::Alerts => Page::Notifications,
+        Tab::Settings => Page::Settings,
+    })
 }
 
-fn menu_row(ui: &mut egui::Ui, icon: Icon, label: &str, color: Color32) -> bool {
+/// A round button at the top right. `on`: its page is open.
+fn pill_icon(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> egui::Response {
+    if !on {
+        return icon_button(ui, icon, 38.0, tip);
+    }
+    pill(ui, Some(icon), "", Fill::Primary, 38.0).on_hover_text(tip)
+}
+
+fn menu_line(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+    let x = rect.shrink2(vec2(10.0, 0.0)).x_range();
+    ui.painter().hline(x, rect.center().y, Stroke::new(1.0, pal(ui).muted.gamma_multiply(0.25)));
+}
+
+fn menu_row(ui: &mut Ui, icon: Icon, label: &str, color: Color32) -> bool {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     if r.hovered() || r.has_focus() {
-        ui.painter().rect_filled(rect, 12, pal(ui).hover_bg);
+        ui.painter().rect_filled(rect, 12, pal(ui).inside.hover);
     }
     paint_icon(ui, icon, pos2(rect.left() + 20.0, rect.center().y), 18.0, color);
     line(ui, pos2(rect.left() + 38.0, rect.center().y - 9.0), label, FontId::proportional(13.5), color, 180.0);
     r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn paint_boot(ui: &egui::Ui, now: f32, progress: f32, lit: [Option<f64>; 4], leaving: Option<f32>) {
+fn paint_boot(ui: &Ui, now: f32, progress: f32, lit: [Option<f64>; 4], leaving: Option<f32>) {
     let screen = ui.ctx().input(|i| i.content_rect());
     let out = leaving.map_or(0.0, |t| t * t);
     let (alpha, zoom) = (1.0 - out, 1.0 + 0.08 * out);
@@ -654,7 +722,7 @@ fn paint_boot(ui: &egui::Ui, now: f32, progress: f32, lit: [Option<f64>; 4], lea
     });
 
     let tiles = [
-        (Icon::User, Color32::from_rgb(31, 139, 255)),
+        (Icon::Player, Color32::from_rgb(31, 139, 255)),
         (Icon::Users, Color32::from_rgb(34, 197, 90)),
         (Icon::Star, Color32::from_rgb(242, 183, 5)),
         (Icon::Charts, Color32::from_rgb(255, 45, 85)),
@@ -678,6 +746,15 @@ fn lighten(c: Color32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lens_lands_exactly_on_tabs_of_any_width() {
+        let w = [80.0, 100.0, 60.0];
+        assert_eq!([0.0, 1.0, 2.0].map(|i| tab_span(&w, i)), [(0.0, 80.0), (80.0, 100.0), (180.0, 60.0)]);
+        assert_eq!(tab_span(&w, 0.5), (40.0, 90.0));
+        assert!(tab_span(&w, 2.1).0 > 180.0 && tab_span(&w, -0.1).0 < 0.0);
+        assert_eq!((tab_span(&[50.0], 0.0), tab_span(&[], 0.0)), ((0.0, 50.0), (0.0, 0.0)));
+    }
 
     #[test]
     fn easings_start_at_zero_and_settle_on_one() {

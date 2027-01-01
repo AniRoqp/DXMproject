@@ -1,0 +1,32 @@
+DXMproject
+Copyright (c) 2027 AniRoqp
+https://github.com/AniRoqp/DXMproject
+
+DXMproject may be used by anyone for anything noncommercial. It may not be changed, built upon or
+passed on. The full terms are in LICENSE (PolyForm Strict License 1.0.0). For anything else, ask
+AniRoqp first: https://github.com/AniRoqp/DXMproject/issues
+
+
+Credit
+------
+
+The notices that say who made DXMproject are in this file, in LICENSE, at the top of every source file,
+in the program itself and in the properties of DXMproject.exe. No license is given to remove or change
+them.
+
+No license is given to use the name DXMproject, the name AniRoqp or the DXMproject logo for another
+program, or to present a copy as the original.
+
+
+What these terms do not cover
+-----------------------------
+
+Libraries     THIRD-PARTY.txt lists what DXMproject.exe is built with. Every author keeps their rights,
+              and their own terms apply.
+Fonts         Inter and Noto Sans Thai in assets/fonts, under the SIL Open Font License 1.1. The text is
+              in assets/fonts/OFL.txt.
+Brand marks   The Roblox, Discord and GitHub marks belong to those companies. Game and item pictures
+              belong to their creators.
+
+
+DXMproject is not affiliated with Roblox Corporation.

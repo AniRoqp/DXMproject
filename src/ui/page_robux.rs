@@ -1,6 +1,9 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Robux prices: this country's packs ranked by value, and Premium across App Stores.
 
-use eframe::egui::{self, pos2, vec2, FontId, Rect, RichText, Sense};
+use eframe::egui::{self, pos2, vec2, FontId, Rect, RichText, Sense, Ui};
 
 use crate::api::format_commas;
 use crate::app::DxmApp;
@@ -13,7 +16,7 @@ use crate::ui::shell::arrive;
 use crate::ui::widgets::*;
 
 impl DxmApp {
-    pub fn page_robux(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    pub fn page_robux(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
         if self.shelf.packs.is_none() && !self.shelf.loading {
             acts.push(Action::LoadRobux);
         }
@@ -25,7 +28,7 @@ impl DxmApp {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     page_title(ui, "Robux");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    at_end(ui, |ui| {
                         if self.shelf.loading {
                             loader(ui, 24.0);
                         } else if icon_button(ui, Icon::Refresh, 38.0, "Read the prices again").clicked() {
@@ -47,7 +50,7 @@ impl DxmApp {
 
     /// The currency prices are shown in: the chosen one, or the one Roblox charges here.
     fn shown_currency(&self) -> String {
-        let chosen = &self.settings.robux_currency;
+        let chosen = &self.settings.currency;
         if !chosen.is_empty() {
             return chosen.clone();
         }
@@ -55,7 +58,7 @@ impl DxmApp {
         pack.map_or("USD".to_owned(), |p| p.currency.clone())
     }
 
-    fn currency_choice(&mut self, ui: &mut egui::Ui) {
+    fn currency_choice(&mut self, ui: &mut Ui) {
         let now = self.shown_currency();
         let Some(Ok(rates)) = &self.shelf.rates else {
             ui.add_enabled_ui(false, |ui| pill(ui, None, &now, Fill::Glass, 36.0));
@@ -64,7 +67,7 @@ impl DxmApp {
         let mut picked = None;
         egui::ComboBox::from_id_salt("robux-currency").selected_text(&now).width(110.0).height(320.0).show_ui(ui, |ui| {
             ui.add(egui::TextEdit::singleline(&mut self.shelf.find_currency).hint_text("Find").desired_width(96.0));
-            if ui.selectable_label(self.settings.robux_currency.is_empty(), "My country's").clicked() {
+            if ui.selectable_label(self.settings.currency.is_empty(), "My country's").clicked() {
                 picked = Some(String::new());
             }
             let want = self.shelf.find_currency.trim().to_uppercase();
@@ -78,13 +81,13 @@ impl DxmApp {
             }
         });
         if let Some(c) = picked {
-            self.settings.robux_currency = c;
+            self.settings.currency = c;
             self.shelf.find_currency.clear();
             save_settings(&self.settings);
         }
     }
 
-    fn pack_cards(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn pack_cards(&self, ui: &mut Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let packs = match &self.shelf.packs {
             Some(Ok(packs)) => packs,
@@ -93,8 +96,7 @@ impl DxmApp {
                 return;
             }
             None => {
-                card_frame(ui, 20).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                card_frame(ui, 20).wide(ui, |ui| {
                     ui.vertical_centered(|ui| loader(ui, 30.0));
                 });
                 return;
@@ -103,8 +105,7 @@ impl DxmApp {
         let Some(best) = packs.first() else { return };
         let currency = self.shown_currency();
         let rates = self.shelf.rates.as_ref().and_then(|r| r.as_ref().ok());
-        card_frame(ui, 22).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        card_frame(ui, 22).wide(ui, |ui| {
             ui.label(RichText::new("Most Robux for your money").font(bold(13.0)).color(crate::theme::accent_color(ui)));
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
@@ -142,7 +143,7 @@ impl DxmApp {
         for (i, pack) in packs.iter().enumerate() {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
             ui.add_space(6.0);
-            ui.painter().rect_filled(rect, 16, if i == 0 { p.selected_bg } else { p.surface_bg });
+            ui.painter().rect_filled(rect, 16, if i == 0 { p.inside.chosen } else { p.inside.tile });
             rank(ui, rect, i);
             let x = rect.left() + 62.0;
             line(ui, pos2(x, rect.top() + 11.0), &format!("{} Robux", format_commas(pack.robux)), bold(15.0), p.text, 180.0);
@@ -162,22 +163,18 @@ impl DxmApp {
         }
     }
 
-    fn store_card(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn store_card(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let currency = self.shown_currency();
         let Some(stores) = &self.shelf.stores else { return };
-        card_frame(ui, 20).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Premium price by country").font(bold(18.0)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.shelf.reading_stores {
-                        loader(ui, 24.0);
-                        ui.label(RichText::new("Reading every store").color(p.muted));
-                    } else if pill(ui, Some(Icon::Refresh), "Read again", Fill::Glass, 34.0).clicked() {
-                        acts.push(Action::ReadStores);
-                    }
-                });
+        card_frame(ui, 20).wide(ui, |ui| {
+            headed(ui, "Premium price by country", 18.0, |ui| {
+                if self.shelf.reading_stores {
+                    loader(ui, 24.0);
+                    ui.label(RichText::new("Reading every store").color(p.muted));
+                } else if pill(ui, Some(Icon::Refresh), "Read again", Fill::Glass, 34.0).clicked() {
+                    acts.push(Action::ReadStores);
+                }
             });
             ui.add_space(6.0);
             let names = PLANS.map(|n| format!("Premium {n}"));
@@ -215,7 +212,7 @@ impl DxmApp {
                     continue;
                 }
                 if home || r.hovered() {
-                    ui.painter().rect_filled(rect, 13, if home { p.selected_bg } else { p.hover_bg });
+                    ui.painter().rect_filled(rect, 13, if home { p.inside.chosen } else { p.inside.hover });
                 }
                 let y = rect.center().y - 9.0;
                 if shown.is_some() {
@@ -247,13 +244,13 @@ impl DxmApp {
         });
     }
 
-    fn rates_note(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn rates_note(&self, ui: &mut Ui, acts: &mut Vec<Action>) {
         let text = match &self.shelf.rates {
             Some(Ok(r)) => format!("Exchange rates of {}. Your bank may use slightly different ones.", r.day),
             _ => return,
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(text).size(12.5).color(pal(ui).muted));
+            ui.label(muted(ui, text, 12.5));
             if ui.link(RichText::new("Rates By Exchange Rate API").size(12.5)).clicked() {
                 acts.push(Action::OpenUrl(RATES_BY.into()));
             }
@@ -269,7 +266,7 @@ fn price(amount: f64, pack: &Pack, rates: Option<&Rates>, currency: &str) -> Str
     }
 }
 
-fn rank(ui: &egui::Ui, row: Rect, i: usize) {
+fn rank(ui: &Ui, row: Rect, i: usize) {
     let p = pal(ui);
     let at = pos2(row.left() + 32.0, row.center().y);
     if i == 0 {
@@ -280,13 +277,13 @@ fn rank(ui: &egui::Ui, row: Rect, i: usize) {
     }
 }
 
-fn right_line(ui: &egui::Ui, at: egui::Pos2, text: &str, font: FontId, color: egui::Color32) {
+fn right_line(ui: &Ui, at: egui::Pos2, text: &str, font: FontId, color: egui::Color32) {
     ui.painter().text(at, egui::Align2::RIGHT_TOP, text, font, color);
 }
 
-fn share_bar(ui: &egui::Ui, rect: Rect, part: f64, best: bool) {
+fn share_bar(ui: &Ui, rect: Rect, part: f64, best: bool) {
     let p = pal(ui);
-    ui.painter().rect_filled(rect, 3, p.placeholder);
+    ui.painter().rect_filled(rect, 3, p.inside.waiting);
     let fill = Rect::from_min_size(rect.min, vec2(rect.width() * part.clamp(0.02, 1.0) as f32, rect.height()));
     ui.painter().rect_filled(fill, 3, if best { GREEN } else { p.text.gamma_multiply(0.7) });
 }

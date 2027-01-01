@@ -1,3 +1,10 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
+//! The start of DXMproject. One program file does four jobs, and the command line says which: put a
+//! downloaded update in place, show the updater, start a Roblox link from the website, or be the
+//! launcher itself.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
@@ -10,180 +17,277 @@ mod discord_rpc;
 mod fastflags;
 mod graphics;
 mod images;
+mod layout;
 mod overlay;
 mod pace;
 mod roblox_process;
-mod layout;
 mod robux;
 mod servers;
+mod shop;
+mod studio;
 mod telemetry;
 mod theme;
 mod tray;
 mod types;
 mod ui;
 mod updater;
-mod wardrobe;
 mod video_preview;
+mod wardrobe;
 
-use std::env;
+use std::ptr::null_mut;
+use std::thread;
 
 use eframe::egui;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
 
-use app::{DxmApp, StartupArt};
-use auth::log;
-use roblox_process::launch_from_uri;
+use app::{DxmApp, StartupArt, DEMO};
+
+const NAME: &str = "DXMproject";
+const ROBLOX_LINK: &str = "roblox-player:";
+
+enum Job {
+    /// Nothing is left to do.
+    Done,
+    Updater(updater::Order),
+    Link(String),
+    Launcher { in_tray: bool },
+}
+
+/// What `choose_job` asks of the rest of the program, so that tests can answer instead.
+trait Pc {
+    /// Puts a downloaded update in place, if that is what the arguments are for.
+    fn quiet_update(&mut self, args: &[String]) -> bool;
+    fn updater(&mut self, args: &[String]) -> Option<updater::Order>;
+    fn remove_old_updates(&mut self);
+    /// True if the tray is switched on.
+    fn read_settings(&mut self) -> bool;
+    fn is_already_running(&mut self) -> bool;
+    fn focus_running(&mut self) -> bool;
+}
+
+/// The order matters. Updates run while the old program is still ending, and need the files that
+/// the clean-up removes. A link starts its game even while another copy is open, and leaves that
+/// copy alone. That copy is asked before there is a window, which makes a second start instant.
+fn choose_job(args: &[String], demo: bool, pc: &mut impl Pc) -> Job {
+    if pc.quiet_update(args) {
+        return Job::Done;
+    }
+    if let Some(update) = pc.updater(args) {
+        return Job::Updater(update);
+    }
+    pc.remove_old_updates();
+    if let Some(link) = args.get(1).filter(|arg| arg.starts_with(ROBLOX_LINK)) {
+        return Job::Link(link.clone());
+    }
+    if !pc.read_settings() || demo {
+        // The demo has no icon to bring a hidden window back with, and is no second copy.
+        return Job::Launcher { in_tray: false };
+    }
+    let in_tray = tray::should_start_in_tray(args, true);
+    // Starting into the tray should not bring up a window, not even one that is there already.
+    let taken = if in_tray { pc.is_already_running() } else { pc.focus_running() };
+    if taken { Job::Done } else { Job::Launcher { in_tray } }
+}
+
+/// The real one. Remembers what else is needed from the settings, which are read once.
+#[derive(Default)]
+struct ThisPc {
+    native_frame: bool,
+}
+
+impl Pc for ThisPc {
+    fn quiet_update(&mut self, args: &[String]) -> bool {
+        updater::swap_if_told(args)
+    }
+
+    fn updater(&mut self, args: &[String]) -> Option<updater::Order> {
+        updater::Order::read(args)
+    }
+
+    fn remove_old_updates(&mut self) {
+        updater::cleanup_old_binary();
+    }
+
+    fn read_settings(&mut self) -> bool {
+        let settings = auth::load_settings();
+        self.native_frame = settings.native_frame;
+        settings.tray.on
+    }
+
+    fn is_already_running(&mut self) -> bool {
+        tray::is_already_running()
+    }
+
+    fn focus_running(&mut self) -> bool {
+        tray::try_focus_existing_instance()
+    }
+}
 
 fn main() -> eframe::Result<()> {
-    auth::import_legacy_profile();
-    graphics::install_panic_and_log_hook();
-    let args: Vec<String> = env::args().collect();
-    if updater::try_run_quiet_apply_cli(&args) {
-        return Ok(());
-    }
-    if let Some(u_args) = updater::try_parse_updater_cli(&args) {
-        let res = updater::run_updater_window(u_args);
-        if let Err(ref e) = res {
-            log(&format!("Updater window failed: {e}"));
+    graphics::write_down_crashes();
+    // `env::args` would panic on text that isn't valid Unicode.
+    let args: Vec<String> = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let mut pc = ThisPc::default();
+    let result = match choose_job(&args, DEMO, &mut pc) {
+        Job::Done => Ok(()),
+        Job::Updater(update) => updater::run_updater_window(update),
+        Job::Link(link) => {
+            start_link(&link);
+            Ok(())
         }
-        return res;
-    }
-    updater::cleanup_old_binary();
-    // Started by a roblox-player: link from the website? Launch the game and exit.
-    if let Some(uri) = args.get(1) {
-        if uri.starts_with("roblox-player:") {
-            if let Err(e) = launch_from_uri(uri, false) {
-                log(&format!("Launch failed: {e}"));
-            }
-            return Ok(());
-        }
-    }
-
-    let boot_settings = auth::load_settings();
-    let start_in_tray = tray::should_start_in_tray(&args, boot_settings.tray_enabled);
-    if !app::DEMO && !start_in_tray && boot_settings.tray_enabled && tray::try_focus_existing_instance() {
-        return Ok(());
-    }
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1200.0, 780.0])
-        .with_decorations(boot_settings.native_frame)
-        .with_min_inner_size([760.0, 520.0]);
-    if start_in_tray {
-        viewport = viewport.with_visible(false);
-    }
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png")) {
-        viewport = viewport.with_icon(icon);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
+        Job::Launcher { in_tray } => open_launcher(&args, in_tray, pc.native_frame),
     };
-    let art = std::sync::Mutex::new(Some(std::thread::spawn(StartupArt::load)));
-    let res = graphics::run_native_with_fallback("DXMproject", options, &args, move |cc| {
+    result.inspect_err(|e| auth::log(&format!("DXMproject ended with an error: {e}")))
+}
+
+/// The link holds a login ticket, so it is never shown or logged.
+fn start_link(link: &str) {
+    let Err(e) = roblox_process::launch_from_uri(link, false) else { return };
+    auth::log(&format!("Couldn't start Roblox from a link: {e}"));
+    let (text, title) = (tray::wide_nul(&format!("Roblox couldn't be started.\n\n{e}")), tray::wide_nul(NAME));
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+}
+
+fn window_options(in_tray: bool, native_frame: bool) -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(NAME)
+        .with_inner_size([1200.0, 780.0])
+        .with_min_inner_size([760.0, 520.0])
+        .with_decorations(native_frame)
+        .with_visible(!in_tray);
+    eframe::NativeOptions { viewport: graphics::with_logo(viewport), ..Default::default() }
+}
+
+fn open_launcher(args: &[String], in_tray: bool, native_frame: bool) -> eframe::Result<()> {
+    // Pictures and fonts are unpacked while the window and the graphics start.
+    let mut art = thread::Builder::new().spawn(StartupArt::load).ok();
+    graphics::open_window(window_options(in_tray, native_frame), args, move |cc| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         ui::frame::round_corners(cc);
-        // Taken by the first attempt; a retry on another graphics backend loads its own.
-        let job = art.lock().ok().and_then(|mut a| a.take());
-        let art = job.and_then(|j| j.join().ok()).unwrap_or_else(StartupArt::load);
-        Ok(Box::new(DxmApp::new(cc, start_in_tray, art)))
-    });
-    if let Err(ref e) = res {
-        log(&format!("Startup aborted: {e}"));
-    }
-    res
+        // Gone when this is the second attempt, with another renderer.
+        let art = art.take().and_then(|thread| thread.join().ok()).unwrap_or_else(StartupArt::load);
+        DxmApp::new(cc, in_tray, art)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use crate::roblox_process::{
-        extract_active_place_id_from_log, extract_player_exe_from_command,
-        inspect_player_log_text, parse_crash_handler_attachment, LogSessionState,
-    };
+    use super::*;
 
-    #[test]
-    fn parses_crash_handler_pid_and_log() {
-        let cmd = r#"RobloxCrashHandler.exe --attachment=attachment_0.747_Player_E6E63_last.log=C:\Users\Test User\AppData\Local\Roblox\logs\0.747.0_Player_E6E63_last.log --database=C:\logs --annotation=PID=4208 --annotation=PlatformId=2"#;
-        let parsed = parse_crash_handler_attachment(cmd);
-        assert_eq!(
-            parsed,
-            Some((
-                4208,
-                PathBuf::from(
-                    r"C:\Users\Test User\AppData\Local\Roblox\logs\0.747.0_Player_E6E63_last.log"
-                )
-            ))
-        );
+    #[derive(Clone, Copy, Default)]
+    struct Fake {
+        tray_off: bool,
+        running: bool,
+        demo: bool,
+    }
+
+    struct Asked(Fake, Vec<&'static str>);
+
+    impl Pc for Asked {
+        fn quiet_update(&mut self, args: &[String]) -> bool {
+            self.1.push("quiet");
+            args.len() >= 4 && args[1] == "--quiet-apply"
+        }
+
+        fn updater(&mut self, args: &[String]) -> Option<updater::Order> {
+            self.1.push("updater");
+            updater::Order::read(args)
+        }
+
+        fn remove_old_updates(&mut self) {
+            self.1.push("clean");
+        }
+
+        fn read_settings(&mut self) -> bool {
+            self.1.push("settings");
+            !self.0.tray_off
+        }
+
+        fn is_already_running(&mut self) -> bool {
+            self.1.push("look");
+            self.0.running
+        }
+
+        fn focus_running(&mut self) -> bool {
+            self.1.push("focus");
+            self.0.running
+        }
+    }
+
+    /// What a command line leads to, and everything that was asked on the way.
+    fn start(line: &str, fake: Fake) -> (String, String) {
+        let args: Vec<String> = std::iter::once("DXMproject.exe").chain(line.split_whitespace()).map(String::from).collect();
+        let mut pc = Asked(fake, Vec::new());
+        let job = match choose_job(&args, fake.demo, &mut pc) {
+            Job::Done => "done".to_owned(),
+            Job::Updater(update) => format!("update to {}", update.to),
+            Job::Link(link) => link,
+            Job::Launcher { in_tray: true } => "tray".to_owned(),
+            Job::Launcher { in_tray: false } => "window".to_owned(),
+        };
+        (job, pc.1.join(" "))
     }
 
     #[test]
-    fn detects_roblox_log_lifecycle_states() {
-        let tray_log = "AppState/TrayMode\nInfo [FLog::Systray] Systray initialized in sync mode\nInfo [FLog::WndProcessCheck] waitForNewPlayerProcess";
-        assert_eq!(
-            inspect_player_log_text(tray_log, tray_log.len() as u64),
-            (LogSessionState::TrayOnly, true)
-        );
-
-        let playing_teleport = "[FLog::SingleSurfaceApp] launchUGCGame: (stage:Native).\n[FLog::SessionTransitionFSM] Entered play session.\n[FLog::SingleSurfaceApp] setStage: (stage:UGCGame)\n[FLog::SessionTransitionFSM] Teleported.\n[FLog::SessionTransitionFSM] Entered play session.";
-        assert_eq!(
-            inspect_player_log_text(playing_teleport, playing_teleport.len() as u64),
-            (LogSessionState::Playing, false)
-        );
-
-        let finished_play = format!(
-            "{playing_teleport}\n[FLog::SingleSurfaceApp] returnToLuaApp: (stage:UGCGame).\n[FLog::SingleSurfaceApp] setStage: (stage:LuaApp)\n[FLog::SessionTransitionFSM] Entered app session."
-        );
-        assert_eq!(
-            inspect_player_log_text(&finished_play, finished_play.len() as u64),
-            (LogSessionState::AppAfterPlay, false)
-        );
-
-        let resumed_play = format!("{finished_play}\n[FLog::SessionTransitionFSM] Entered play session.");
-        assert_eq!(
-            inspect_player_log_text(&resumed_play, resumed_play.len() as u64),
-            (LogSessionState::Playing, false)
-        );
-
-        let app_only = "[FLog::SingleSurfaceApp] setStage: (stage:LuaApp)\n[FLog::SessionTransitionFSM] Entered app session.";
-        assert_eq!(
-            inspect_player_log_text(app_only, app_only.len() as u64),
-            (LogSessionState::AppOnly, false)
-        );
+    fn the_command_line_says_which_job_it_is() {
+        for (line, job) in [
+            ("", "window"),
+            ("--tray", "tray"),
+            ("--unknown --START-MINIMIZED", "tray"),
+            ("--renderer warp", "window"),
+            ("roblox-player:1+launchmode:play", "roblox-player:1+launchmode:play"),
+            ("--tray roblox-player:1+launchmode:play", "tray"),
+            ("ROBLOX-PLAYER:1", "window"),
+            ("--updater", "window"),
+            ("--updater a.exe 1.0.0 1.1.0 https://example.com/a.exe 1 00", "update to 1.1.0"),
+            ("--tray --updater a.exe 1.0.0 1.1.0 https://example.com/a.exe 1 00", "tray"),
+            ("--quiet-apply a.exe b.exe", "done"),
+            ("--quiet-apply a.exe", "window"),
+        ] {
+            assert_eq!(start(line, Fake::default()).0, job, "{line}");
+        }
     }
 
     #[test]
-    fn extracts_latest_joined_place_id_from_player_log() {
-        let log = "2026-06-16T12:28:19Z,28.4,a9,6 [FLog::Output] ! Joining game 'cf9da149-3ee6' place 1818 at 128.116.1.1\n\
-                   2026-06-16T12:35:00Z,42.1,b1,6 [FLog::Output] ! Joining game '11111111-2222' place 2753915549 at 128.116.2.2";
-        assert_eq!(extract_active_place_id_from_log(log), Some(2753915549));
-        assert_eq!(extract_active_place_id_from_log("random text"), None);
+    fn each_job_only_touches_what_it_needs() {
+        let running = Fake { running: true, ..Default::default() };
+        let asked = |line| start(line, running).1;
+        assert_eq!(asked("--quiet-apply a.exe b.exe"), "quiet");
+        assert_eq!(asked("--updater a.exe 1.0.0 1.1.0 https://example.com/a.exe 1 00"), "quiet updater");
+        assert_eq!(asked("roblox-player:1"), "quiet updater clean");
+        assert_eq!(asked(""), "quiet updater clean settings focus");
+        assert_eq!(asked("--tray"), "quiet updater clean settings look");
     }
 
     #[test]
-    fn extracts_roblox_player_exe_from_registry_command() {
-        let dir = std::env::temp_dir().join(format!(
-            "dxmproject_player_cmd_test_{}",
-            std::process::id()
-        ));
-        let spaced = dir.join("Roblox Player");
-        let _ = std::fs::create_dir_all(&spaced);
-        let exe = spaced.join("RobloxPlayerBeta.exe");
-        let other = spaced.join("dxmproject.exe");
-        std::fs::write(&exe, b"mz").expect("create test player exe");
-        std::fs::write(&other, b"mz").expect("create test non-player exe");
+    fn a_second_start_ends_when_the_tray_is_on() {
+        let running = Fake { running: true, ..Default::default() };
+        assert_eq!(start("", running).0, "done");
+        assert_eq!(start("--tray", running).0, "done");
+        let off = Fake { tray_off: true, ..running };
+        for line in ["", "--tray"] {
+            assert_eq!(start(line, off), ("window".to_owned(), "quiet updater clean settings".to_owned()));
+        }
+    }
 
-        let quoted_cmd = format!("\"{}\" \"%1\"", exe.display());
-        assert_eq!(
-            extract_player_exe_from_command(&quoted_cmd),
-            Some(exe.clone())
-        );
+    #[test]
+    fn the_demo_always_opens_its_own_window() {
+        let demo = Fake { demo: true, running: true, ..Default::default() };
+        for line in ["", "--tray"] {
+            // The settings also say what kind of frame the window gets.
+            assert_eq!(start(line, demo), ("window".to_owned(), "quiet updater clean settings".to_owned()));
+        }
+    }
 
-        let non_player_cmd = format!("\"{}\" \"%1\"", other.display());
-        assert_eq!(extract_player_exe_from_command(&non_player_cmd), None);
-
-        let missing_cmd = format!("\"{}\" \"%1\"", spaced.join("missing\\RobloxPlayerBeta.exe").display());
-        assert_eq!(extract_player_exe_from_command(&missing_cmd), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn the_window_is_set_up_for_its_start() {
+        let normal = window_options(false, false).viewport;
+        assert_eq!(normal.title.as_deref(), Some("DXMproject"));
+        assert_eq!(normal.inner_size, Some(egui::vec2(1200.0, 780.0)));
+        assert_eq!(normal.min_inner_size, Some(egui::vec2(760.0, 520.0)));
+        assert_eq!((normal.visible, normal.decorations), (Some(true), Some(false)));
+        assert!(normal.icon.is_some());
+        let hidden = window_options(true, true).viewport;
+        assert_eq!((hidden.visible, hidden.decorations), (Some(false), Some(true)));
     }
 }

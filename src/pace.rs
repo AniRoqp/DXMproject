@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Decides how often DXMproject wakes up. egui redraws the whole window on every wake-up, so idle
 //! CPU use is set here rather than by how much is on screen.
 

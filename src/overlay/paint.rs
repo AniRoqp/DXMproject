@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! Draws the strip into a small bitmap: a dark glass pill like the ones on the bio page.
 
 use std::ptr::{null, null_mut};

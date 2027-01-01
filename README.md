@@ -4,12 +4,12 @@
   <p><strong>A light Roblox launcher for Windows, written in Rust.</strong></p>
   <p>English · <a href="README.th.md">ภาษาไทย</a></p>
   <p><a href="https://github.com/AniRoqp/DXMproject/releases/latest"><strong>Download DXMproject.exe</strong></a></p>
-  <p><sub>Modified version of <a href="https://github.com/gothssmy-design/rustblox">RustBlox</a> by gothssmy-design · GPL-3.0</sub></p>
+  <p><sub>By AniRoqp · <a href="LICENSE">License</a> · <a href="NOTICE">Credits</a></sub></p>
 </div>
 
 ![Home page with the last game, friends and recent games](docs/home.webp)
 
-DXMproject is one `.exe` with no installer and no WebView. Browse games, friends and your avatar, pick the server closest to you, and start the official Roblox client when you press **Play**. While nothing changes on screen it uses 0% CPU.
+DXMproject is one `.exe` with no installer and no WebView. Browse games, friends and the avatar shop, dress up, pick the server closest to you, and start the official Roblox client when you press **Play**. While nothing changes on screen it uses 0% CPU.
 
 The pictures here come from the demo build: the account and its friends are made up, the games are Roblox's public charts.
 
@@ -19,23 +19,66 @@ The pictures here come from the demo build: the account and its friends are made
 2. [Download `DXMproject.exe`](https://github.com/AniRoqp/DXMproject/releases/latest) and put it in a folder you can write to.
 3. Open it and sign in with **Quick Login**: type the code it shows, or scan the QR, on a device where you are already signed in to Roblox. DXMproject never asks for your password.
 
-Windows may show a SmartScreen warning because the file is not code-signed. You can [build it yourself](#build-it-yourself) instead.
+Windows may show a SmartScreen warning because the file is not code-signed. You can [check that it is the real one](#check-your-copy) first.
 
 ## Guide
 
+### Find your way
+
+![The menu behind your picture](docs/menu.webp)
+
+- **The bar at the top** has the five pages used most: Home, Charts, Friends, Avatar and Shop.
+- **The bell** opens alerts, and **your Robux** open the price comparison.
+- **Your picture** holds the rest: other accounts, your profile, Studio, Settings, performance and limits, Customise, and light or dark mode.
+- **Home** shows every row Roblox's own home page has for you, such as *Recommended For You*, and the charts below them. Rest the mouse on a game to see its video.
+
+You can put any page back in the bar with **Customise**.
+
+![Home page further down, with favourites and recommended rows](docs/home-rows.webp)
+
+### Shop
+
+![Shop with accessories](docs/shop.webp)
+
+**Shop** is the Roblox Marketplace: departments, search, price, order and limited items. You can also paste an item's link.
+
+- **Try it on** puts an item on your avatar before you own it. Try as many together as you like; the page adds up what they cost.
+- **Buy** opens [DXMproject's own Roblox game](shop-game), where Roblox asks you to confirm. The price is the same, and DXMproject gets a share of it. The button only shows once that game is public.
+- **Buy on Roblox** opens the item's page on roblox.com. DXMproject gets nothing from that.
+
+DXMproject never spends Robux by itself.
+
+![An item with its price and the buttons to try it on and buy it](docs/shop-item.webp)
+
 ### Dress up
 
-![Avatar page with four accessories worn together](docs/avatar.webp)
+![Avatar page with 13 accessories worn together](docs/avatar.webp)
 
 Open **Avatar**, choose a category and click an item to put it on. Click it again to take it off.
 
-- **Several at once.** With *Wear several of the same kind together* on, hats, hair and other accessories add up, to Roblox's limit of 10. Layered clothing goes to 5, and **Wearing** lets you change which layer is on top.
+- **As many as you like.** With *Wear more than one of each kind* on, hats, hair and other accessories add up without end. Roblox itself keeps 10 accessories and 5 layers of clothing, so that is what other players see: the ones you put on first. The rest is drawn in DXMproject only, and **Wearing** marks it *only you see it*. Layers can change places there too.
 - **Any skin colour.** **Body & Skin** colours the whole body or one part, from Roblox's palette or a hex code.
-- **Body shape.** Height, width, head, build and proportion sliders, in the same tab.
-- **Mistakes are cheap.** Undo and redo sit under the figure. Turn *Save every change to Roblox right away* off to try things first and save once.
+- **Body shape.** Height, width, head, build and proportion, in the same tab. Drag a slider or type the number.
+- **Mistakes are cheap.** Undo and redo sit under the figure. Turn *Save to Roblox after every change* off to try things first and save once.
 - **Outfits.** **Save outfit** stores what you wear. The **Outfits** tab puts it back on.
 
 Colours, clothes and body are sent to Roblox in one request, so an avatar can no longer end up half changed.
+
+#### Adjust an accessory
+
+![Adjusting the position, rotation and size of a hat](docs/adjust.webp)
+
+Press **Adjust** next to something in **Wearing**. Drag a slider, or click its number and type:
+
+| | X | Y | Z | Roblox allows |
+| --- | --- | --- | --- | --- |
+| **Position** | left, right | down, up | front, back | 0.25 studs each way |
+| **Rotation** | tip front, back | turn right, left | lean right, left | 30° each way, 15° for X on the chest and back |
+| **Size** | width | height | depth | 80% to 120% |
+
+*Each axis by itself* stretches an item, *Keep its shape* sizes it evenly. Every group has its own undo arrow. Roblox draws your avatar again after you let go, which takes a few seconds.
+
+These are Roblox's own limits, so others see the same as you. Roblox adjusts hats and accessories for the face, neck, shoulders, chest and back. Hair, waist accessories and layered clothing stay as they were made.
 
 ![Skin colours and body shape](docs/colours.webp)
 
@@ -53,6 +96,19 @@ No program can make a given server answer faster. What lowers ping is joining on
 
 Finding a server's city needs you to be signed in: DXMproject asks Roblox the question its own client asks before joining.
 
+### Build in Roblox Studio
+
+![Studio page with experiences to edit and recent place files](docs/studio.webp)
+
+**Studio** opens Roblox Studio and what you work on in it. If Studio is missing, the page offers Roblox's own installer.
+
+- **Your experiences** lists what you, and the groups you can edit for, have made. Click one to open it in Studio. Right-click for its page, Creator Hub or its place ID.
+- **Files on this PC** are the `.rbxl` and `.rbxlx` files Studio opened last. Choose another with **Open a file**, or drop it on the page.
+- The page of a game you can edit has an **Edit in Studio** button, and the tray icon can open Studio too.
+- **Settings → Studio** can show the overlay on top of Studio (CPU, GPU and RAM), use your FastFlags there, and tell Discord that you are building. The first two start switched off.
+
+Studio signs in by itself. If it was last used with another account, the page says so, because it can only open what its own account may edit.
+
 ### Numbers on top of the game
 
 ![Overlay with FPS, CPU, GPU, RAM and ping above a window](docs/overlay.webp)
@@ -67,7 +123,7 @@ Turn on **Settings → Overlay**, choose the numbers and a corner. `Ctrl+Shift+O
 
 Click your picture at the top right, then **Customise**.
 
-- Drag the dots to reorder the home page and the menu. The eye hides a part.
+- Drag the dots to reorder the home page and the menu. The eye hides a part. A page that is not in the bar moves behind your picture.
 - **Text** adds your own card. `{name}`, `{friends}`, `{online}`, `{robux}`, `{time}` and `{date}` turn into the real thing.
 - **Links** adds buttons that open a web page, or a game by its place ID.
 - **Picture** adds an image from the web or from your PC.
@@ -102,24 +158,33 @@ DXMproject looks for a new release every 10 minutes while it runs and shows a no
 - `Ctrl+K` searches games from any page.
 - Friends, requests, followers, profiles, favourites and game passes.
 - FastFlags and an FPS cap, with JSON import and export.
-- RAM and CPU limits for the launcher, behind the chip button.
+- RAM and CPU limits for the launcher, under **Performance and limits** behind your picture.
 - Tray, start with Windows, Discord Rich Presence, and closing leftover Roblox processes. Each has its own switch.
 
 ## Privacy and safety
 
-- The Roblox session is encrypted with Windows DPAPI for your Windows account and stays in `%LOCALAPPDATA%\DXMproject`. The first run copies an existing RustBlox profile; the original stays where it is.
+- The Roblox session is encrypted with Windows DPAPI for your Windows account and stays in `%LOCALAPPDATA%\DXMproject`.
 - DXMproject talks to Roblox, GitHub (updates), Apple's App Store pages and the exchange rate service (Robux page), your local Discord app, and any web pictures you add yourself.
 - It starts the official client and writes `ClientAppSettings.json`. It is not an exploit, script executor or injector. It is still an unofficial tool, so nobody can promise zero risk, above all with FastFlags you import.
 
 ## Known limits
 
 - Made for Windows 10 and 11, 64-bit.
-- This version was tested with a made-up account and a stand-in game window. Saving avatars and outfits, joining servers and looking up their cities follow Roblox's web interfaces, but have not been tried on a live account yet. Please [open an issue](https://github.com/AniRoqp/DXMproject/issues) if something is off.
-- [`linux/`](linux/) holds a separate, experimental launcher that needs an engine and a Roblox Android package that are not included. See [its README](linux/README.md).
+- This version was tested with a made-up account and a stand-in game window. Saving avatars and outfits, trying on items from the shop, joining servers and looking up their cities follow Roblox's web interfaces, but have not been tried on a live account yet. Neither has buying through the shop game with real Robux, nor the list of your own experiences; opening Studio, a file and a public place was tried with the real Studio. Please [open an issue](https://github.com/AniRoqp/DXMproject/issues) if something is off.
+
+## Check your copy
+
+The only real downloads are on [this page](https://github.com/AniRoqp/DXMproject/releases). GitHub builds them from this repository and signs a record of it, so a changed copy from somewhere else can't pass. With [GitHub CLI](https://cli.github.com):
+
+```powershell
+gh attestation verify DXMproject.exe --repo AniRoqp/DXMproject
+```
+
+This works for 1.2.0 and later.
 
 ## Build it yourself
 
-Needs [Rust](https://rustup.rs/) on Windows:
+For your own use, unchanged. Needs [Rust](https://rustup.rs/) on Windows:
 
 ```powershell
 cargo build --release
@@ -132,20 +197,28 @@ The result is `target\release\DXMproject.exe`.
 | `cargo test` | Runs the unit tests |
 | `cargo build --release --features demo` | Made-up account with public charts, for screenshots. Uses no session and leaves the registry and Roblox alone |
 | `python tools/make_assets.py` | Rebuilds the logo, the `.ico` and the icon atlas |
+| `python shop-game/make_place.py "DXMproject Shop.rbxlx"` | Makes the [shop game](shop-game) that **Buy** opens |
 
 To publish a version, raise `version` in `Cargo.toml`, commit, and push a tag with the same number. [The release workflow](.github/workflows/release.yml) tests it, builds it and publishes the `.exe`, and running copies find it within 10 minutes:
 
 ```powershell
-git tag v1.0.1
-git push origin main v1.0.1
+git tag v1.2.0
+git push origin main v1.2.0
 ```
-
-A fork that publishes its own builds changes `RELEASES_REPO` in `src/updater.rs`.
 
 ## License
 
-[GPL-3.0](LICENSE), the same as RustBlox. The original work is copyright gothssmy-design and contributors; this repository contains modified versions of their files.
+Copyright © 2027 AniRoqp. The source is here to be read, not to be taken. [PolyForm Strict 1.0.0](LICENSE) sets the terms:
 
-The data centre numbers in `src/servers.rs` come from [RoSeal](https://github.com/RoSeal-Extension/Data), GPL-3.0. The bundled fonts, [Inter](https://github.com/rsms/inter) and [Noto Sans Thai](https://github.com/notofonts/thai), are under the SIL Open Font License 1.1.
+| You may | You may not |
+| --- | --- |
+| Use DXMproject for free, for anything noncommercial | Use it commercially |
+| Read the source and build it for yourself | Change it, or make something new out of it |
+| Share a link to this page | Upload the program or its source anywhere else |
+| | Remove the credit, or use the name or logo for another program |
+
+Want to do something from the right-hand side? [Ask first](https://github.com/AniRoqp/DXMproject/issues). Copies that break these terms get a takedown notice.
+
+[NOTICE](NOTICE) has the credits and what these terms don't cover: [libraries](THIRD-PARTY.txt), [fonts](assets/fonts/OFL.txt), and the name and logo. [Version 1.0.0](docs/version-1.0.0.md) stays under GPL-3.0.
 
 DXMproject is not affiliated with Roblox Corporation. Game pictures belong to their creators.

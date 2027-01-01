@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2027 AniRoqp
+// SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+
 //! The strip of numbers over the game: FPS, CPU, GPU and RAM.
 //!
 //! It is a click-through window of its own, so nothing is loaded into Roblox and its memory is
@@ -78,11 +81,13 @@ pub struct OverlayConfig {
     pub ram: bool,
     pub ping: bool,
     pub spot: Spot,
+    /// On top of Roblox Studio as well.
+    pub studio: bool,
 }
 
 impl Default for OverlayConfig {
     fn default() -> Self {
-        Self { on: true, fps: true, cpu: true, gpu: true, ram: true, ping: true, spot: Spot::Top }
+        Self { on: true, fps: true, cpu: true, gpu: true, ram: true, ping: true, spot: Spot::Top, studio: false }
     }
 }
 
@@ -101,6 +106,7 @@ impl OverlayConfig {
                 .iter()
                 .find(|s| v["spot"].as_str() == Some(s.1))
                 .map_or(def.spot, |s| s.0),
+            studio: flag("studio", def.studio),
         }
     }
 
@@ -113,6 +119,7 @@ impl OverlayConfig {
             "ram": self.ram,
             "ping": self.ping,
             "spot": Spot::ALL[self.spot.index()].1,
+            "studio": self.studio,
         })
     }
 }
@@ -387,6 +394,8 @@ struct Hud {
     /// The window the strip sits on.
     over: HWND,
     in_game: bool,
+    /// The program in front is Studio, which has no server and no single frame rate.
+    in_studio: bool,
     /// Turned off with the hotkey.
     muted: bool,
     preview_until: Option<Instant>,
@@ -406,6 +415,7 @@ impl Hud {
             config: OverlayConfig::default(),
             over: null_mut(),
             in_game: false,
+            in_studio: false,
             muted: false,
             preview_until: None,
             timer: 0,
@@ -436,13 +446,17 @@ impl Hud {
     /// Runs whenever another window comes to the front, and with every tick.
     fn look_for_game(&mut self) {
         let front = unsafe { GetForegroundWindow() };
-        if self.in_game && front == self.over {
+        if self.in_game && front == self.over && (self.config.studio || !self.in_studio) {
             return;
         }
         let pid = owner(front);
-        if pid != 0 && exe_name(pid).is_some_and(|name| name.eq_ignore_ascii_case(&target())) {
+        let name = if pid == 0 { None } else { exe_name(pid) };
+        let is = |exe: &str| name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(exe));
+        let studio = self.config.studio && is(crate::studio::EXE);
+        if studio || is(&target()) {
             self.leave();
             self.in_game = true;
+            self.in_studio = studio;
             self.follow(front, Some(pid));
             let keys = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
             unsafe { RegisterHotKey(null_mut(), HOTKEY_ID, keys, u32::from(b'O')) };
@@ -464,6 +478,7 @@ impl Hud {
             unsafe { UnregisterHotKey(null_mut(), HOTKEY_ID) };
         }
         self.in_game = false;
+        self.in_studio = false;
         self.preview_until = None;
         self.over = null_mut();
         self.reading = None;
@@ -489,7 +504,7 @@ impl Hud {
             return;
         }
         if let Some(mut reading) = self.meter.read() {
-            reading.ping = (self.in_game && self.config.ping).then(|| self.probe.now()).flatten();
+            reading.ping = (self.in_game && !self.in_studio && self.config.ping).then(|| self.probe.now()).flatten();
             if self.reading.replace(reading).is_none() {
                 self.wake_in(EVERY_MS);
             }
@@ -510,7 +525,11 @@ impl Hud {
 
     fn draw(&mut self) {
         let Some(reading) = self.reading.filter(|_| !self.muted) else { return self.hide() };
-        let cells = cells(&self.config, &reading);
+        let mut config = self.config.clone();
+        // Studio draws its panels and the scene separately, so counting its frames says nothing.
+        config.fps &= !self.in_studio;
+        config.ping &= !self.in_studio;
+        let cells = cells(&config, &reading);
         let Some(area) = picture(self.over).filter(|_| !cells.is_empty()) else { return self.hide() };
         let dpi = unsafe { GetDpiForWindow(self.over) }.max(96);
         let scale = dpi as f32 / 96.0;
@@ -620,7 +639,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip_and_bad_input() {
-        let config = OverlayConfig { on: false, gpu: false, spot: Spot::BottomRight, ..Default::default() };
+        let config = OverlayConfig { on: false, gpu: false, spot: Spot::BottomRight, studio: true, ..Default::default() };
         assert_eq!(OverlayConfig::from_json(&config.to_json()), config);
         assert_eq!(OverlayConfig::from_json(&Value::Null), OverlayConfig::default());
         assert_eq!(OverlayConfig::from_json(&json!({"spot": "moon", "on": 3})), OverlayConfig::default());
