@@ -376,7 +376,10 @@ fn stream_download_exe(
         .get(exe_url)
         .set("User-Agent", concat!("dxmproject/", env!("CARGO_PKG_VERSION")))
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("GitHub answered with error {code}."),
+            ureq::Error::Transport(t) => format!("Could not reach GitHub ({}).", t.kind()),
+        })?;
 
     if let Some(len) = resp
         .header("content-length")
@@ -614,10 +617,11 @@ struct UpdaterApp {
     smooth_progress: f32,
     started_at: Instant,
     worker_started: bool,
+    accent: Color32,
 }
 
 impl UpdaterApp {
-    fn new(args: UpdaterArgs) -> Self {
+    fn new(args: UpdaterArgs, accent: Color32) -> Self {
         let total = args.exe_size;
         Self {
             args,
@@ -630,6 +634,7 @@ impl UpdaterApp {
             smooth_progress: 0.0,
             started_at: Instant::now(),
             worker_started: false,
+            accent,
         }
     }
 
@@ -733,8 +738,7 @@ impl eframe::App for UpdaterApp {
             self.start_worker(ui.ctx());
         }
 
-        let settings = load_settings();
-        let accent = theme_accent(&settings);
+        let accent = self.accent;
         let phase = self
             .shared
             .lock()
@@ -849,10 +853,16 @@ impl eframe::App for UpdaterApp {
                             );
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                if ui.button("Retry").clicked() {
+                                let (w, gap) = (136.0, 8.0);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.add_space((ui.available_width() - w * 2.0 - gap) * 0.5 - gap);
+                                let button = |text| egui::Button::new(text).min_size(egui::vec2(w, 30.0));
+                                if ui.add(button("Try again")).clicked() {
                                     self.start_worker(ui.ctx());
                                 }
-                                if ui.button("Close").clicked() {
+                                // The program on disk is still the old one and still works.
+                                if ui.add(button("Open the old one")).clicked() {
+                                    let _ = Command::new(&self.args.target_exe).spawn();
                                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             });
@@ -932,7 +942,7 @@ pub fn run_updater_window(args: UpdaterArgs) -> eframe::Result<()> {
         install_fonts(&cc.egui_ctx, crate::theme::read_system_fonts());
         crate::ui::glass::install(&cc.egui_ctx, crate::ui::glass::SkinPixels::decode());
         apply_theme(&cc.egui_ctx, &settings);
-        Ok(Box::new(UpdaterApp::new(args.clone())))
+        Ok(Box::new(UpdaterApp::new(args.clone(), theme_accent(&settings))))
     })
 }
 
