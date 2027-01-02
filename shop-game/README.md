@@ -14,11 +14,9 @@ The share goes to whoever owns the game, so sign in as **@aniro_qp**.
    python shop-game/make_place.py "DXMproject Shop.rbxlx"
    ```
 
-2. Open it in Roblox Studio and choose **File → Publish to Roblox**. The name has to begin with `DXMproject Shop`, because that is how the program finds the game.
+2. Open it in Roblox Studio, choose **File → Publish to Roblox As** and pick the game with the ID `10798927894`. The program knows the game by that number, so its name can be anything Roblox accepts. For another game, change `STORE` in `src/shop.rs`.
 3. In **File → Experience Settings → Security**, turn on **Allow Third Party Sales**. Without it, Roblox refuses to sell items made by others.
 4. Fill in the content questionnaire on [Creator Hub](https://create.roblox.com/dashboard/creations) and make the game public. Roblox asks for an account at least two days old and an age check. [More conditions](https://create.roblox.com/docs/production/publishing/publish-experiences-and-places) apply if players under 16 should be able to join.
-
-If the game is online already, open the new file and choose **File → Publish to Roblox As**, then pick that game. An older one can sell only one item at a time.
 
 That is all. Every copy of DXMproject looks for the game by itself and shows **Buy** from then on.
 
@@ -47,11 +45,9 @@ Roblox holds the Robux for up to 30 days first. The numbers are [Roblox's](https
 ส่วนแบ่งเข้าบัญชีที่เป็นเจ้าของเกม จึงต้องล็อกอินเป็น **@aniro_qp**
 
 1. เปิดไฟล์ `DXMproject Shop.rbxlx` ใน Roblox Studio (ถ้าไม่มีไฟล์ ให้รันคำสั่งในข้อ 1 ด้านบน)
-2. เลือก **File → Publish to Roblox** ตั้งชื่อให้ขึ้นต้นด้วย `DXMproject Shop` เพราะโปรแกรมหาเกมจากชื่อนี้
+2. เลือก **File → Publish to Roblox As** แล้วเลือกเกมที่มี ID `10798927894` โปรแกรมรู้จักเกมจากเลขนี้ ชื่อเกมจึงเป็นอะไรก็ได้ที่ Roblox รับ ถ้าจะใช้เกมอื่น ให้แก้ `STORE` ใน `src/shop.rs`
 3. ไปที่ **File → Experience Settings → Security** แล้วเปิด **Allow Third Party Sales** ถ้าไม่เปิด Roblox จะไม่ยอมขายของที่คนอื่นทำ
 4. ตอบแบบสอบถามเนื้อหาใน [Creator Hub](https://create.roblox.com/dashboard/creations) แล้วตั้งเกมเป็นสาธารณะ บัญชีต้องมีอายุอย่างน้อยสองวันและผ่านการยืนยันอายุ ถ้าอยากให้คนอายุต่ำกว่า 16 เข้าได้ มี[เงื่อนไขเพิ่ม](https://create.roblox.com/docs/production/publishing/publish-experiences-and-places)
-
-ถ้าเกมออนไลน์อยู่แล้ว ให้เปิดไฟล์ใหม่ เลือก **File → Publish to Roblox As** แล้วเลือกเกมเดิม เพราะตัวเก่าขายได้ทีละชิ้นเท่านั้น
 
 เท่านี้ก็เสร็จ DXMproject ทุกเครื่องจะหาเกมเจอเองแล้วแสดงปุ่ม **Buy**
 

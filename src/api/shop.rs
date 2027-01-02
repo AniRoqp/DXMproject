@@ -100,7 +100,7 @@ pub fn fetch_departments() -> Result<Vec<Department>, String> {
 pub fn fetch_store() -> Result<Option<u64>, String> {
     let path = format!("v2/users/{SELLER}/games?accessFilter=Public&limit=50&sortOrder=Asc");
     let v = twice(|| Call::get("games", &path).json())?;
-    let store = list(&v, "data").find(|game| str_of(&game["name"]).starts_with(STORE));
+    let store = list(&v, "data").find(|game| id_of(&game["id"]) == Some(STORE));
     Ok(store.and_then(|game| id_of(&game["rootPlace"]["id"])))
 }
 
@@ -365,15 +365,18 @@ mod tests {
     }
 
     #[test]
-    fn the_store_is_known_by_its_name() {
-        let _a = fake::answers(|a| {
-            if !a.url.starts_with("https://games.roblox.com/v2/users/12360463913/games?accessFilter=Public") {
-                return None;
-            }
-            let game = |id: u64, name: &str| json!({ "id": id, "name": name, "rootPlace": { "id": id * 10, "type": "Place" } });
-            Some(json!({ "data": [game(1, "My Obby"), game(2, "DXMproject Shop [NEW]")] })).and_then(fake::ok)
-        });
-        assert_eq!(fetch_store(), Ok(Some(20)));
+    fn the_store_is_known_by_its_number() {
+        // One after the other: both ask for the same address, and the answers are shared by all tests.
+        for (number, place) in [(STORE, Some(STORE * 10)), (2, None)] {
+            let _a = fake::answers(move |a| {
+                if !a.url.starts_with("https://games.roblox.com/v2/users/12360463913/games?accessFilter=Public") {
+                    return None;
+                }
+                let game = |id: u64, name: &str| json!({ "id": id, "name": name, "rootPlace": { "id": id * 10, "type": "Place" } });
+                fake::ok(json!({ "data": [game(1, "DXMproject Shop"), game(number, "Any name")] }))
+            });
+            assert_eq!(fetch_store(), Ok(place));
+        }
     }
 
     #[test]

@@ -131,8 +131,9 @@ pub struct Key {
 /// Whose game sells things: AniRoqp's. Roblox pays the owner of a game a share of whatever is bought
 /// inside it, and the buyer pays the same as on roblox.com.
 pub const SELLER: u64 = 12_360_463_913;
-/// That game is the one whose name begins like this. Until there is one, nothing is sold there.
-pub const STORE: &str = "DXMproject Shop";
+/// That game, by the number Roblox gave it. Its name can't tell, because Roblox decides which names it
+/// accepts. While the game isn't public, nothing is sold there.
+pub const STORE: u64 = 10_798_927_894;
 
 /// As many things as Roblox offers in one window, and as fit into what a game can be told.
 pub const AT_ONCE: usize = 16;
