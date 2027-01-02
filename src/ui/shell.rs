@@ -22,6 +22,8 @@ use crate::ui::widgets::*;
 
 pub const BAR_H: f32 = 70.0;
 pub const PAGE_W: f32 = 1180.0;
+/// For shelves with the avatar beside them.
+pub const WIDE_PAGE_W: f32 = 1640.0;
 
 /// The loading screen never holds the app back longer than this.
 const BOOT_MAX: f64 = 4.0;
@@ -37,6 +39,8 @@ pub struct Shell {
     boot: Boot,
     page: Option<(PageKey, f64)>,
     lens: Option<(usize, f32, f64)>,
+    /// The tab under the mouse.
+    hovered: Option<Tab>,
     /// The menu under the picture shows how much of the PC the app uses.
     performance: bool,
     status: (String, f64),
@@ -94,6 +98,13 @@ pub fn arrive<R>(ui: &mut Ui, step: usize, add: impl FnOnce(&mut Ui) -> R) -> R 
         ui.with_visual_transform(shift, add).inner
     })
     .inner
+}
+
+/// From here on the bar has room for the name and the Robux.
+const WIDE_BAR: f32 = 940.0;
+
+fn bar_width(window: f32) -> f32 {
+    window.min(PAGE_W + 40.0) - 40.0
 }
 
 impl DxmApp {
@@ -224,14 +235,23 @@ impl DxmApp {
         }
     }
 
+    /// Whether the bar says how many Robux there are, in a window this wide.
+    pub fn bar_shows_robux(&self, window: f32) -> bool {
+        bar_width(window) >= WIDE_BAR && !self.has_tab(Tab::Robux)
+    }
+
+    fn has_tab(&self, tab: Tab) -> bool {
+        self.settings.layout.tabs.iter().any(|t| t.tab == tab && t.shown)
+    }
+
     pub fn top_bar(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
         let full = ui.max_rect();
         if !self.settings.native_frame {
             drag_area(ui, full, "bar");
         }
-        let bar = Rect::from_center_size(full.center(), vec2(full.width().min(PAGE_W + 40.0) - 40.0, 54.0));
-        let wide = bar.width() >= 940.0;
+        let bar = Rect::from_center_size(full.center(), vec2(bar_width(full.width()), 54.0));
+        let wide = bar.width() >= WIDE_BAR;
 
         // Brand
         let brand = Rect::from_min_size(bar.min, vec2(if wide { 170.0 } else { 44.0 }, bar.height()));
@@ -249,8 +269,7 @@ impl DxmApp {
         }
 
         // Right side
-        let in_bar = |tab| self.settings.layout.tabs.iter().any(|t| t.tab == tab && t.shown);
-        let (bell, robux) = (!in_bar(Tab::Alerts), wide && !in_bar(Tab::Robux));
+        let (bell, robux) = (!self.has_tab(Tab::Alerts), self.bar_shows_robux(full.width()));
         let right = Rect::from_min_max(pos2(bar.right() - 330.0, bar.top()), bar.max);
         let mut side = ui.new_child(
             egui::UiBuilder::new()
@@ -358,6 +377,7 @@ impl DxmApp {
             self.shell.lens = None;
         }
 
+        let mut hovered = None;
         for (i, (which, icon, label)) in tabs.into_iter().enumerate() {
             let rect = tab(i as f32);
             let resp = ui
@@ -389,10 +409,17 @@ impl DxmApp {
                 self.unread_badge(ui, icon_at + vec2(9.0, -9.0));
             }
             let resp = if wide { resp } else { resp.on_hover_text(label) };
+            if resp.hovered() {
+                hovered = Some(which);
+            }
             if resp.clicked() {
                 acts.push(open_tab(which));
             }
         }
+        if let Some(Action::Go(page)) = hovered.filter(|_| hovered != self.shell.hovered).map(open_tab) {
+            acts.push(Action::Prepare(page));
+        }
+        self.shell.hovered = hovered;
     }
 
     fn unread_badge(&self, ui: &Ui, at: egui::Pos2) {

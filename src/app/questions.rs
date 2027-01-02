@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::shop::Key;
 use crate::types::{AvatarTab, SocialTab};
 
 /// Numbers are universes, unless it says otherwise.
@@ -59,6 +60,8 @@ pub(super) enum Ask {
     Look,
     SaveLook,
     Figure,
+    /// The files of accessories, so that they can be moved here.
+    Kits,
     Items(AvatarTab),
     Outfits,
     /// Putting one on, or changing the saved ones.
@@ -69,8 +72,19 @@ pub(super) enum Ask {
     Store,
     Shop,
     MoreShop,
-    /// The item whose window is open.
+    /// The item that is open.
     ShopItem,
+    Recommended,
+    /// Whole avatars, and more of them.
+    Styles,
+    MoreStyles,
+    /// What one of them consists of.
+    StyleInside,
+    Suggestions,
+    /// Prices of what is going to be bought.
+    Checkout,
+    /// By item: making it a favourite, or taking that back.
+    Mark(Key),
     /// The avatar with something on that is only tried.
     Fitting,
 
@@ -109,7 +123,8 @@ impl Ask {
         matches!(
             self,
             Search | LinkWindow | Players | MorePlayers | People(_) | MorePeople(_) | Servers(_) | Items(_) | Outfits
-                | Shop | MoreShop | ShopItem | Fitting | Login | Wallpaper
+                | Shop | MoreShop | ShopItem | Styles | MoreStyles | StyleInside | Suggestions | Checkout | Fitting
+                | Login | Wallpaper
         )
     }
 

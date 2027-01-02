@@ -6,7 +6,7 @@
 //! What may be worn together, undo and saving are the business of `wardrobe.rs`. This page shows
 //! what it says and hands over the clicks.
 
-mod adjust;
+pub mod adjust;
 mod body;
 mod catalog;
 mod tiles;
@@ -17,11 +17,12 @@ use std::convert::Infallible;
 use eframe::egui::{self, vec2, Align, Color32, InputState, Key, Label, Layout, Modifiers, RichText, Sense, Ui, Vec2};
 
 use crate::app::DxmApp;
+use crate::avatar_3d::Hold;
 use crate::theme::{bold, card_frame, pal, BLUE, GREEN, ORANGE, RED};
-use crate::types::{Action, AvatarLook, AvatarTab, Rig};
+use crate::types::{Action, AvatarLook, AvatarTab, Page, Rig};
 use crate::ui::icons::Icon;
 use crate::ui::widgets::*;
-use crate::wardrobe::Wardrobe;
+use crate::wardrobe::{self, Fit, Wardrobe};
 
 const GAP: f32 = 16.0;
 /// Buttons under the avatar.
@@ -66,9 +67,14 @@ impl DxmApp {
                 let beside = egui::Id::unique("height beside the avatar");
                 let tall: f32 = ui.data(|d| d.get_temp(beside)).unwrap_or_default();
                 ui.add_space(follow(ui.cursor().top(), ui.clip_rect().top(), tall - height));
-                if self.stage.draw(ui, size, flat.as_deref()) {
+                self.show_look();
+                let told = self.stage.draw(ui, size, flat.as_deref(), self.held_accessory());
+                if told.again {
                     self.stage.problem = None;
                     self.load_avatar_3d();
+                }
+                if let (Some(fit), Some(id)) = (told.fit, self.avatar_fitting.item) {
+                    self.dress(id, |look| wardrobe::fit(look, id, fit));
                 }
                 ui.add_space(12.0);
                 self.dressing_history(ui, acts);
@@ -91,6 +97,13 @@ impl DxmApp {
             let beside = egui::Id::unique("height beside the avatar");
             ui.data_mut(|d| d.insert_temp(beside, list.response.rect.height()));
         });
+    }
+
+    /// The accessory whose sliders are open, for the handles on the avatar.
+    fn held_accessory(&self) -> Option<Hold> {
+        let (fitting, look) = (self.avatar_fitting, self.wardrobe.look.as_ref()?);
+        let item = look.worn.iter().find(|a| Some(a.id) == fitting.item && self.avatar_tab == AvatarTab::Wearing)?;
+        Some(Hold { id: item.id, kind: item.kind.id, fit: Fit::of(item), fitting })
     }
 
     /// Changes the look. See `RIG_STEP` for what `step` does.
@@ -198,8 +211,9 @@ impl DxmApp {
 
     fn dressing_head(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Avatar").font(bold(22.0)));
-            ui.add_space(8.0);
+            if segmented(ui, &["Marketplace", "Customize"], 1).is_some() {
+                acts.push(Action::Go(Page::Shop));
+            }
             let rig = self.wardrobe.look.as_ref().map_or(usize::MAX, |look| usize::from(look.rig != RIGS[0]));
             if let Some(i) = segmented(ui, &RIGS.map(Rig::word), rig) {
                 self.dress(RIG_STEP, |look| look.rig = RIGS[i]);
@@ -255,13 +269,13 @@ fn columns(page: f32) -> (f32, f32) {
 
 /// How far down the avatar moves to stay in sight while the page scrolls. `top` is where it would
 /// be without that, `seen` the upper edge of what can be seen, `spare` how much longer the list is.
-fn follow(top: f32, seen: f32, spare: f32) -> f32 {
+pub fn follow(top: f32, seen: f32, spare: f32) -> f32 {
     const ABOVE: f32 = 10.0;
     (seen + ABOVE - top).min(spare).max(0.0)
 }
 
 /// `Some(true)` for redo, `Some(false)` for undo.
-fn history_key(i: &mut InputState) -> Option<bool> {
+pub fn history_key(i: &mut InputState) -> Option<bool> {
     // The longer one first: egui also takes it for Ctrl+Z.
     let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || i.consume_key(Modifiers::COMMAND, Key::Y);
     (redo || i.consume_key(Modifiers::COMMAND, Key::Z)).then_some(redo)
@@ -330,7 +344,6 @@ mod tests {
     use super::*;
     use crate::types::{Style, Wearable};
     use crate::ui::glass;
-    use crate::wardrobe;
 
     pub(super) fn item(id: u64, kind: u64) -> Wearable {
         Wearable { id, kind: wardrobe::kind(kind).unwrap(), name: format!("item {id}"), ..Default::default() }

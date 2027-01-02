@@ -241,6 +241,13 @@ impl Fit {
     }
 }
 
+/// Moves, turns or resizes one of the accessories that are worn.
+pub fn fit(look: &mut AvatarLook, id: u64, fit: Fit) {
+    if let Some(item) = look.worn.iter_mut().find(|a| a.id == id) {
+        fit.put_on(item);
+    }
+}
+
 /// The avatar on screen, what Roblox last confirmed, and the way between the two.
 #[derive(Default)]
 pub struct Wardrobe {
@@ -273,6 +280,11 @@ impl Wardrobe {
             self.look = Some(if kept { look } else { state.clone() });
         }
         self.saved = Some(state);
+    }
+
+    /// What Roblox last said, or agreed to.
+    pub fn on_roblox(&self) -> Option<&AvatarLook> {
+        self.saved.as_ref()
     }
 
     /// Changes the draft. Edits with the same `key` right after each other, such as dragging one

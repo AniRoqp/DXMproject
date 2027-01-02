@@ -9,16 +9,29 @@
 
 mod fetch;
 mod figure;
+mod gear;
+mod gizmo;
+mod mesh;
+mod model;
+mod place;
 mod read;
 mod view;
+mod worn;
 
 use eframe::egui::TextureId;
 use image::RgbaImage;
 
 use crate::avatar_gpu::{AvatarGpu, View};
+use crate::types::{AvatarLook, Wearable};
+use crate::wardrobe::{is_accessory, Fit};
+use gear::{due_kits, known_kits, kit_changes, Kit};
+use place::{plus, Vec3};
+use worn::Rack;
 
 pub use fetch::{load_avatar_3d_data, load_flat_look, load_look};
 pub use figure::demo_figure;
+pub use gear::{fetch_kits, forget_lost_kits, next_try};
+pub use gizmo::{Fitting, Hold, Tool, AXES};
 pub use view::Camera;
 
 /// A corner of a triangle. The graphics card reads it as it is.
@@ -34,7 +47,7 @@ pub struct Corner {
     paint: [u8; 4],
 }
 
-/// `Part::bytes` would hand out gaps otherwise.
+/// `bytes` would hand out gaps otherwise.
 const _: () = assert!(size_of::<Corner>() == 9 * 4);
 
 /// Puts the corners in the order that makes the side their normals point to the front. Clothes are
@@ -74,21 +87,34 @@ impl Part {
         self.corners.len() as u32
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        let corners = self.corners.as_slice();
-        // Nothing but numbers without gaps, so every byte of it has a value.
-        unsafe { std::slice::from_raw_parts(corners.as_ptr().cast(), size_of_val(corners)) }
+    pub fn corners(&self) -> &[Corner] {
+        &self.corners
     }
+}
+
+/// Corners as the graphics card reads them.
+pub fn bytes(corners: &[Corner]) -> &[u8] {
+    // Nothing but numbers without gaps, so every byte of it has a value.
+    unsafe { std::slice::from_raw_parts(corners.as_ptr().cast(), size_of_val(corners)) }
 }
 
 /// How a shape gets to where the camera looks: its middle to 0, and its ends to -1 and 1.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Frame {
+pub struct Frame {
     center: [f32; 3],
     scale: f32,
 }
 
 impl Frame {
+    /// Leaves room below the feet, and more above the head for hats and hair.
+    fn of_body(size: Vec3, middle: Vec3) -> Self {
+        const ABOVE: f32 = 0.17;
+        const BELOW: f32 = 0.05;
+        let height = size[1].max(1.0);
+        let center = plus(middle, [0.0, height * (ABOVE - BELOW) * 0.5, 0.0]);
+        Self { center, scale: 2.0 / (height * (1.0 + ABOVE + BELOW)) }
+    }
+
     fn place(self, corners: &mut [Corner]) {
         for c in corners {
             c.pos = std::array::from_fn(|k| (c.pos[k] - self.center[k]) * self.scale);
@@ -98,16 +124,34 @@ impl Frame {
 
 pub struct Figure {
     parts: Vec<Part>,
+    /// How many there are, also after they were handed out.
+    count: usize,
+    frame: Frame,
+    /// What can be changed here.
+    rack: Rack,
     /// The yaw at which it first faces the user.
     first_yaw: f32,
 }
 
 impl Figure {
+    /// Takes parts that are still in studs.
+    fn new(mut parts: Vec<Part>, frame: Frame, first_yaw: f32, rack: Rack) -> Self {
+        parts.iter_mut().for_each(|part| frame.place(&mut part.corners));
+        Self { count: parts.len(), parts, frame, rack, first_yaw }
+    }
+
     /// Puts another drawing of the same avatar into this one. What both show is there only once.
     fn add(&mut self, other: Self) {
-        let new = other.parts.into_iter().filter(|part| self.parts.iter().all(|known| known.corners != part.corners));
-        let new: Vec<_> = new.collect();
-        self.parts.extend(new);
+        let mut now = Vec::new();
+        for part in other.parts {
+            let known = self.parts.iter().position(|known| known.corners == part.corners);
+            now.push(known.unwrap_or_else(|| {
+                self.parts.push(part);
+                self.parts.len() - 1
+            }));
+        }
+        self.count = self.parts.len();
+        self.rack.add(other.rack, |part| now.get(part).copied());
     }
 
     /// The graphics card needs them only once, and they can be tens of megabytes. So whoever asks
@@ -157,6 +201,10 @@ pub struct Stage {
     pub outdated: bool,
     /// Why the last load came to nothing.
     pub problem: Option<String>,
+    /// What `wear` was told last, and what was known about accessories then.
+    told: Option<(Vec<Wearable>, u64)>,
+    /// What `wear` still needs the files of.
+    missing: Vec<u64>,
 }
 
 struct Actor {
@@ -199,6 +247,7 @@ impl Stage {
                 self.camera = Camera { zoom: self.camera.zoom, ..Camera::facing(figure.first_yaw) };
             }
             self.actor = Some(Actor { figure, user, url });
+            self.told = None;
         }
         self.problem = None;
     }
@@ -207,15 +256,96 @@ impl Stage {
         self.camera = Camera::facing(self.actor.as_ref().map_or(0.0, |actor| actor.figure.first_yaw));
     }
 
+    /// Shows `look` as far as that is possible without Roblox: stiff accessories are moved, put on
+    /// and taken off at once. Returns those whose files are needed for that and can be asked for now.
+    /// Costs nothing when nothing has changed.
+    pub fn wear(&mut self, look: &AvatarLook) -> Vec<u64> {
+        let changes = kit_changes();
+        if self.told.as_ref().is_some_and(|(worn, then)| *then == changes && *worn == look.worn) {
+            return due_kits(&self.missing);
+        }
+        let (Some(gpu), Some(Actor { figure, url: Some(_), .. })) = (&mut self.gpu, &mut self.actor) else { return Vec::new() };
+        self.told = Some((look.worn.clone(), changes));
+        load(figure, gpu);
+        let kits = known_kits();
+        let (rack, frame) = (&mut figure.rack, figure.frame);
+        if !rack.knows_what_was_drawn() {
+            rack.was_drawn_with(look);
+        }
+        rack.recognise(&kits);
+
+        let stiff = || look.worn.iter().filter(|a| is_accessory(a.kind.id));
+        self.missing = stiff().map(|a| a.id).filter(|id| !kits.contains_key(id)).collect();
+        let under_way = due_kits(&self.missing);
+        if !under_way.is_empty() && rack.is_all_new(look) {
+            // Nobody has to stand there bald until the first of it has come.
+            return under_way;
+        }
+        for item in stiff() {
+            if rack.find(item.id).is_some() {
+                continue;
+            }
+            if let Some(Kit::Gear(gear)) = kits.get(&item.id).map(AsRef::as_ref)
+                && !gear.bare
+                && rack.put_on(item.id, gear, figure.count).is_some()
+            {
+                // Its corners follow below.
+                gpu.add(&Part::new(gear.corners.clone(), gear.picture.clone()));
+                figure.count += 1;
+            }
+        }
+        for i in 0..rack.worn.len() {
+            let wanted = stiff().find(|a| a.id == rack.worn[i].id).map(Fit::of);
+            if rack.worn[i].shown == wanted {
+                continue;
+            }
+            let worn = &rack.worn[i];
+            for piece in &worn.pieces {
+                if let Some(fit) = wanted {
+                    let mut corners = worn.fitted(piece, fit);
+                    frame.place(&mut corners);
+                    gpu.reshape(piece.part, &corners);
+                }
+                gpu.show(piece.part, wanted.is_some());
+            }
+            rack.worn[i].shown = wanted;
+        }
+        under_way
+    }
+
+    /// Has the next `wear` look at everything again.
+    pub fn look_again(&mut self) {
+        self.told = None;
+    }
+
+    /// Whether `look` has something that only Roblox can draw, and hasn't.
+    pub fn lacks(&self, look: &AvatarLook) -> bool {
+        self.actor.as_ref().is_none_or(|actor| actor.figure.rack.lacks(look))
+    }
+
+    /// Where the middle of an accessory is, and the three ways a tool goes, as the shader counts.
+    fn axes(&self, id: u64, tool: Tool) -> Option<(Vec3, [Vec3; 3])> {
+        let figure = &self.actor.as_ref()?.figure;
+        let worn = figure.rack.find(id)?;
+        let (middle, ways) = worn.axes(worn.shown?, tool);
+        let Frame { center, scale } = figure.frame;
+        Some((std::array::from_fn(|k| (middle[k] - center[k]) * scale), ways.map(|way| way.map(|n| n * scale))))
+    }
+
     /// The avatar as the camera sees it, `size` pixels large.
     fn picture(&mut self, size: [u32; 2]) -> Option<TextureId> {
         let gpu = self.gpu.as_mut()?;
-        let parts = self.actor.as_mut()?.figure.take_parts();
-        if !parts.is_empty() {
-            gpu.load(&parts);
-        }
+        load(&mut self.actor.as_mut()?.figure, gpu);
         let Camera { yaw, pitch, zoom } = self.camera;
         gpu.picture(View { yaw, pitch, zoom, size })
+    }
+}
+
+/// Hands a figure over to the graphics card, unless it has it already.
+fn load(figure: &mut Figure, gpu: &mut AvatarGpu) {
+    let parts = figure.take_parts();
+    if !parts.is_empty() {
+        gpu.load(&parts);
     }
 }
 
@@ -223,10 +353,12 @@ impl Stage {
 mod tests {
     use super::*;
 
+    const STILL: Frame = Frame { center: [0.0; 3], scale: 1.0 };
+
     fn loaded(user_id: Option<u64>, first_yaw: f32) -> Loaded {
         Loaded::New {
             user_id,
-            figure: Figure { parts: vec![Part::new(Vec::new(), None)], first_yaw },
+            figure: Figure::new(vec![Part::new(Vec::new(), None)], STILL, first_yaw, Rack::default()),
             url: Some(format!("https://t0.rbxcdn.com/{first_yaw}")),
         }
     }
@@ -269,8 +401,9 @@ mod tests {
         let paint = |picture| Part::new(vec![corner], picture).corners[0].paint;
         assert_eq!((paint(None), paint(Some(RgbaImage::new(1, 1)))), ([9, 8, 7, 100], [255, 255, 255, 100]));
         let part = Part::new(vec![corner; 3], None);
-        assert_eq!((part.count(), part.bytes().len()), (3, 108));
-        assert_eq!((&part.bytes()[..4], &part.bytes()[104..]), (&1.0_f32.to_ne_bytes()[..], &[9, 8, 7, 100][..]));
+        let bytes = bytes(part.corners());
+        assert_eq!((part.count(), bytes.len()), (3, 108));
+        assert_eq!((&bytes[..4], &bytes[104..]), (&1.0_f32.to_ne_bytes()[..], &[9, 8, 7, 100][..]));
     }
 
     #[test]
@@ -299,5 +432,35 @@ mod tests {
         assert!(!stage.flat && !stage.loading && !stage.outdated && stage.is_empty());
         assert!(stage.url().is_none() && user(&stage).is_none());
         assert_eq!(stage.camera, Camera { yaw: 0.0, pitch: 0.05, zoom: 1.0 });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn what_is_moved_or_taken_off_is_so_in_the_picture() {
+        let mut gpu = AvatarGpu::new(&crate::avatar_gpu::tests::software()).expect("pipelines");
+        let Loaded::New { mut figure, .. } = demo_figure(&AvatarLook::wearing(Vec::new())) else { panic!("no figure") };
+        let parts = figure.take_parts();
+        gpu.load(&parts);
+        let mut seen = |change: &dyn Fn(&mut AvatarGpu)| {
+            change(&mut gpu);
+            gpu.picture(View { yaw: 0.4, pitch: 0.1, zoom: 1.0, size: [320, 480] });
+            gpu.pixels()
+        };
+        // A small copy of the whole stands in for an accessory.
+        let small = |up: f32| -> Vec<Corner> {
+            let place = |[x, y, z]: [f32; 3]| [x * 0.2 + 0.3, y * 0.2 + up, z * 0.2 - 0.6];
+            parts[0].corners().iter().map(|c| Corner { pos: place(c.pos), ..*c }).collect()
+        };
+        let new = parts.len();
+        let bare = seen(&|_| ());
+        let worn = seen(&|gpu| gpu.add(&Part::new(small(0.0), None)));
+        let moved = seen(&|gpu| gpu.reshape(new, &small(0.3)));
+        assert!(bare != worn && worn != moved && moved != bare);
+        assert!(seen(&|gpu| gpu.show(new, false)) == bare);
+        let put_back = |gpu: &mut AvatarGpu| {
+            gpu.reshape(new, &small(0.0));
+            gpu.show(new, true);
+        };
+        assert!(seen(&put_back) == worn);
     }
 }

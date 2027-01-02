@@ -8,17 +8,32 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
+use super::mesh::room;
+use super::place::Vec3;
 use super::{triangle, unit, Corner, Frame};
 use crate::types::Rgb;
 
 /// The grey of everything that has no colour of its own.
 const PLAIN: Rgb = [220, 220, 225];
 
-/// What the files say, still without the pictures themselves.
+/// What the files say, still without the pictures themselves. Everything is in studs.
 pub struct Sketch {
     /// Corners that go together, and the name of the picture on them.
     pub parts: Vec<(Option<String>, Vec<Corner>)>,
+    pub handles: Vec<Handle>,
+    /// How large each part of the body is, and where its middle is.
+    pub limbs: Vec<(Vec3, Vec3)>,
+    pub frame: Frame,
     pub first_yaw: f32,
+}
+
+/// An accessory in Roblox's drawing. The files don't say which one.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Handle {
+    /// Every corner in the order of the accessory's own file, which is how it is recognised.
+    pub points: Vec<Vec3>,
+    /// Which of the sketch's parts it consists of.
+    pub parts: Vec<usize>,
 }
 
 /// Nothing when there is no surface to show.
@@ -26,12 +41,15 @@ pub fn read_files(sheet: &Value, shape: &[u8], materials: &[u8]) -> Option<Sketc
     let named = sheet["textures"].as_array().into_iter().flatten();
     let mut pictures: Vec<String> = named.filter_map(|n| n.as_str().map(str::to_owned)).collect();
     let (shape, materials) = (String::from_utf8_lossy(shape), String::from_utf8_lossy(materials));
-    let (surfaces, frame) = read_shape(&shape, &read_materials(&materials, &mut pictures))?;
-    let parts = surfaces.into_iter().map(|(picture, mut corners)| {
-        frame.place(&mut corners);
-        (picture.map(|i| pictures[i].clone()), corners)
-    });
-    Some(Sketch { parts: parts.collect(), first_yaw: first_yaw(sheet, frame.center) })
+    let Shape { surfaces, mut handles, limbs, frame } = read_shape(&shape, &read_materials(&materials, &mut pictures))?;
+    let mut parts = Vec::new();
+    for ((handle, picture), corners) in surfaces {
+        if let Some(handle) = handle {
+            handles[handle].parts.push(parts.len());
+        }
+        parts.push((picture.map(|i| pictures[i].clone()), corners));
+    }
+    Some(Sketch { parts, handles, limbs, frame, first_yaw: first_yaw(sheet, frame.center) })
 }
 
 /// The lines that say something: their first word, and the rest.
@@ -143,13 +161,30 @@ impl Points {
     }
 }
 
-/// Three corners for every triangle, sorted by the picture on them. What has none comes first.
-type Surfaces = BTreeMap<Option<usize>, Vec<Corner>>;
+/// Three corners for every triangle, sorted by the accessory they belong to and the picture on
+/// them. The body comes first, and of that what has no picture.
+type Surfaces = BTreeMap<(Option<usize>, Option<usize>), Vec<Corner>>;
 
-fn read_shape(text: &str, materials: &HashMap<&str, Material>) -> Option<(Surfaces, Frame)> {
+struct Shape {
+    surfaces: Surfaces,
+    handles: Vec<Handle>,
+    limbs: Vec<(Vec3, Vec3)>,
+    frame: Frame,
+}
+
+/// What the faces belong to that come next.
+#[derive(Clone, Copy)]
+enum Group {
+    Handle(usize),
+    Limb(usize),
+    Other,
+}
+
+fn read_shape(text: &str, materials: &HashMap<&str, Material>) -> Option<Shape> {
     let mut points = Points::default();
     let mut material = Material::default();
     let mut surfaces = Surfaces::new();
+    let (mut handles, mut limbs, mut group) = (Vec::<Handle>::new(), Vec::<Vec<Vec3>>::new(), Group::Other);
     for (word, rest) in lines(text) {
         match word {
             "v" => points.places.push(numbers(rest).map(|pos| {
@@ -159,14 +194,35 @@ fn read_shape(text: &str, materials: &HashMap<&str, Material>) -> Option<(Surfac
             "vt" => points.spots.push(numbers(rest)),
             "vn" => points.normals.push(numbers(rest).and_then(unit)),
             "usemtl" => material = materials.get(rest).copied().unwrap_or_default(),
-            // Roblox puts invisible shells around layered clothes. They would hide the body.
-            "f" if material.solid > 0 => {
+            "g" => {
+                group = if rest.starts_with("Handle") {
+                    handles.push(Handle::default());
+                    Group::Handle(handles.len() - 1)
+                } else if rest.starts_with("Player") {
+                    limbs.push(Vec::new());
+                    Group::Limb(limbs.len() - 1)
+                } else {
+                    Group::Other
+                };
+            }
+            "f" => {
                 // One point that makes no sense, and the whole face is left out.
                 let corners: Option<Vec<_>> = rest.split_whitespace().map(|c| points.corner(c, material)).collect();
-                let Some([first, others @ ..]) = corners.as_deref() else { continue };
+                let Some(corners) = corners else { continue };
+                match group {
+                    Group::Handle(i) => handles[i].points.extend(corners.iter().map(|c| c.pos)),
+                    Group::Limb(i) => limbs[i].extend(corners.iter().map(|c| c.pos)),
+                    Group::Other => {}
+                }
+                // Roblox puts invisible shells around layered clothes. They would hide the body.
+                let [first, others @ ..] = &corners[..] else { continue };
+                if material.solid == 0 {
+                    continue;
+                }
                 let triangles: Vec<_> = others.windows(2).filter_map(|pair| triangle([*first, pair[0], pair[1]])).collect();
                 if !triangles.is_empty() {
-                    surfaces.entry(material.picture).or_default().extend(triangles.as_flattened());
+                    let handle = if let Group::Handle(i) = group { Some(i) } else { None };
+                    surfaces.entry((handle, material.picture)).or_default().extend(triangles.as_flattened());
                 }
             }
             _ => {}
@@ -175,14 +231,16 @@ fn read_shape(text: &str, materials: &HashMap<&str, Material>) -> Option<(Surfac
     if surfaces.is_empty() {
         return None;
     }
-    let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for (pos, _) in points.places.iter().flatten() {
-        for k in 0..3 {
-            (low[k], high[k]) = (low[k].min(pos[k]), high[k].max(pos[k]));
+    // By the body alone, or the avatar would shrink and jump whenever it puts on something large.
+    let frame = match room(limbs.iter().flatten().copied()) {
+        Some((size, middle)) => Frame::of_body(size, middle),
+        None => {
+            let (size, center) = room(points.places.iter().flatten().map(|(pos, _)| *pos))?;
+            Frame { center, scale: 2.0 / size[1].max(1.0) }
         }
-    }
-    let center = std::array::from_fn(|k| (low[k] + high[k]) / 2.0);
-    Some((surfaces, Frame { center, scale: 2.0 / (high[1] - low[1]).max(1.0) }))
+    };
+    let limbs = limbs.into_iter().filter_map(|limb| room(limb.into_iter())).collect();
+    Some(Shape { surfaces, handles, limbs, frame })
 }
 
 /// The yaw that shows the avatar from where Roblox would photograph it. Seen from above, the avatar
@@ -221,8 +279,8 @@ mod tests {
     }
 
     fn plain(shape: &str) -> Plain {
-        let (mut surfaces, frame) = read_shape(shape, &HashMap::new()).unwrap();
-        let corners = surfaces.remove(&None).unwrap();
+        let Shape { mut surfaces, frame, .. } = read_shape(shape, &HashMap::new()).unwrap();
+        let corners = surfaces.remove(&(None, None)).unwrap();
         assert!(surfaces.is_empty());
         Plain { triangles: corners.as_chunks().0.to_vec(), frame }
     }
@@ -250,8 +308,9 @@ mod tests {
         let m = plain(&format!("{CORNER}v -30 -2 4\nv 10 8 -2\nf 1 2 3"));
         assert_eq!(m.frame, Frame { center: [-10.0, 3.0, 1.0], scale: 0.2 });
         // The highest point ends up at 1 and the lowest at -1.
-        let sketch = read("v 0 -2 0\nv 1 8 0\nv 1 3 0\nf 1 2 3", "", &[]).unwrap();
-        let [(None, corners)] = &sketch.parts[..] else { panic!() };
+        let mut sketch = read("v 0 -2 0\nv 1 8 0\nv 1 3 0\nf 1 2 3", "", &[]).unwrap();
+        let [(None, corners)] = &mut sketch.parts[..] else { panic!() };
+        sketch.frame.place(corners);
         assert_eq!(corners.iter().map(|c| c.pos[1]).collect::<Vec<_>>(), [-1.0, 1.0, 0.0]);
     }
 

@@ -53,6 +53,7 @@ impl DxmApp {
         }
         match action {
             Go(page) => self.go(page),
+            Prepare(page) => self.prepare(&page),
             GoChart(row) => self.open_chart(row),
             Open(game) => self.open_game(game),
             OpenFriend(user) => self.open_person(user),

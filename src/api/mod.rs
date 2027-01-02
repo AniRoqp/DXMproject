@@ -41,7 +41,10 @@ pub use pictures::{fetch_asset_thumbs, fetch_user_renders, icon_covers, wide_cov
 pub use profile::{profile_of, save_bio};
 pub use quick_login::sign_in_with_code;
 pub use session::account_behind;
-pub use shop::{fetch_departments, fetch_shop_item, fetch_shop_pictures, fetch_similar, fetch_store, search_shop};
+pub use shop::{
+    check_items, fetch_departments, fetch_recommended, fetch_shop_item, fetch_shop_pictures, fetch_similar, fetch_store,
+    fetch_style_inside, fetch_style_list, fetch_styles, mark_favorite, search_shop, suggest_words, STYLES_AT_ONCE,
+};
 pub use tabs::{passes_of, servers_of};
 pub use text::{enc, format_commas, new_session_id, str_of};
 pub use version::{newer_roblox, other_build, RobloxBuild};

@@ -70,6 +70,15 @@ impl DxmApp {
         self.show_marks();
     }
 
+    /// Loads what takes longest to load, so that it is there when the page is opened.
+    pub(super) fn prepare(&mut self, page: &Page) {
+        match page {
+            Page::Avatar if self.is_signed_in() => self.load_missing_avatar(),
+            Page::Shop if self.is_signed_in() => self.load_missing_shop(),
+            _ => {}
+        }
+    }
+
     /// Opens a page as the only one there is.
     pub(super) fn start_at(&mut self, page: Page) {
         self.earlier.clear();

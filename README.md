@@ -38,17 +38,21 @@ You can put any page back in the bar with **Customise**.
 
 ### Shop
 
-![Shop with accessories](docs/shop.webp)
+![Shop with recommended items, whole avatars and your avatar beside them](docs/shop.webp)
 
-**Shop** is the Roblox Marketplace: departments, search, price, order and limited items. You can also paste an item's link.
+**Shop** works like the Marketplace in Roblox's own app. Your avatar stands beside the shelves the whole time.
 
-- **Try it on** puts an item on your avatar before you own it. Try as many together as you like; the page adds up what they cost.
-- **Buy** opens [DXMproject's own Roblox game](shop-game), where Roblox asks you to confirm. The price is the same, and DXMproject gets a share of it. The button only shows once that game is public.
-- **Buy on Roblox** opens the item's page on roblox.com. DXMproject gets nothing from that.
+- **Click something to try it on.** Hats, hair and other accessories go on your avatar right away. For clothes and bodies Roblox draws the avatar again, which takes a few seconds. Click once more to take it off.
+- **Explore avatars** has whole avatars that somebody put together, with the price of everything on them.
+- **Find things** by department, with suggestions while you type, or by pasting an item's link. The filters cover order, price, maker, limited items and what isn't for sale.
+- **Details** shows the description, favourites and similar items.
+- **Undo, redo, adjust and empty** sit below the avatar.
+- **Checkout** adds up everything you try on. **Buy** opens [DXMproject's own Roblox game](shop-game), where Roblox shows up to 16 of them in one window and asks you to confirm. The prices are the same, and DXMproject gets a share. The button only shows once that game is public.
+- The arrow beside an item opens its page on roblox.com instead. DXMproject gets nothing from that.
 
 DXMproject never spends Robux by itself.
 
-![An item with its price and the buttons to try it on and buy it](docs/shop-item.webp)
+![Checkout with the price of everything that is tried on](docs/shop-checkout.webp)
 
 ### Dress up
 
@@ -66,17 +70,17 @@ Colours, clothes and body are sent to Roblox in one request, so an avatar can no
 
 #### Adjust an accessory
 
-![Adjusting the position, rotation and size of a hat](docs/adjust.webp)
+![A hat with coloured handles on the avatar, and sliders for X, Y and Z](docs/adjust.webp)
 
-Press **Adjust** next to something in **Wearing**. Drag a slider, or click its number and type:
+Press **Adjust** next to something in **Wearing**, or on what you try on in the shop. Drag the coloured handles on the avatar, drag a slider, or click its number and type. The item moves while you drag.
 
 | | X | Y | Z | Roblox allows |
 | --- | --- | --- | --- | --- |
-| **Position** | left, right | down, up | front, back | 0.25 studs each way |
-| **Rotation** | tip front, back | turn right, left | lean right, left | 30° each way, 15° for X on the chest and back |
-| **Size** | width | height | depth | 80% to 120% |
+| **Move** | left, right | down, up | front, back | 0.25 studs each way |
+| **Rotate** | tip front, back | turn right, left | lean right, left | 30° each way, 15° for X on the chest and back |
+| **Scale** | width | height | depth | 80% to 120% |
 
-*Each axis by itself* stretches an item, *Keep its shape* sizes it evenly. Every group has its own undo arrow. Roblox draws your avatar again after you let go, which takes a few seconds.
+*Keep its shape* sizes an item evenly; turn it off to stretch it along one axis. **Reset** puts it back to how it was made.
 
 These are Roblox's own limits, so others see the same as you. Roblox adjusts hats and accessories for the face, neck, shoulders, chest and back. Hair, waist accessories and layered clothing stay as they were made.
 
@@ -170,7 +174,7 @@ DXMproject looks for a new release every 10 minutes while it runs and shows a no
 ## Known limits
 
 - Made for Windows 10 and 11, 64-bit.
-- This version was tested with a made-up account and a stand-in game window. Saving avatars and outfits, trying on items from the shop, joining servers and looking up their cities follow Roblox's web interfaces, but have not been tried on a live account yet. Neither has buying through the shop game with real Robux, nor the list of your own experiences; opening Studio, a file and a public place was tried with the real Studio. Please [open an issue](https://github.com/AniRoqp/DXMproject/issues) if something is off.
+- This version was tested with a made-up account and a stand-in game window. Saving avatars and outfits, whole avatars and favourites in the shop, joining servers and looking up their cities follow Roblox's web interfaces, but have not been tried on a live account yet. Neither has buying through the shop game with real Robux, nor the list of your own experiences; opening Studio, a file and a public place was tried with the real Studio. Please [open an issue](https://github.com/AniRoqp/DXMproject/issues) if something is off.
 
 ## Check your copy
 

@@ -11,7 +11,7 @@ use eframe::egui::TextureId;
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt};
 
-use crate::avatar_3d::{Corner, Part};
+use crate::avatar_3d::{bytes, Corner, Part};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -32,6 +32,7 @@ struct Batch {
     corners: wgpu::Buffer,
     count: u32,
     picture: wgpu::BindGroup,
+    hidden: bool,
 }
 
 struct Target {
@@ -209,20 +210,45 @@ impl AvatarGpu {
     /// Takes over a new avatar. Call once for each.
     pub fn load(&mut self, parts: &[Part]) {
         let plain = self.upload(1, 1, &[255; 4]);
-        let take = |part: &Part| Batch {
-            corners: self.state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("avatar"),
-                contents: part.bytes(),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            count: part.count(),
-            picture: match &part.picture {
-                Some(p) => self.upload(p.width(), p.height(), p.as_raw()),
-                None => plain.clone(),
-            },
-        };
-        self.figure = parts.iter().map(take).collect();
+        self.figure = parts.iter().map(|part| self.batch(part, Some(&plain))).collect();
         self.drawn = None;
+    }
+
+    /// One more part. Its number is how many there were before.
+    pub fn add(&mut self, part: &Part) {
+        let batch = self.batch(part, None);
+        self.figure.push(batch);
+        self.drawn = None;
+    }
+
+    /// Gives a part other corners, as many as it had.
+    pub fn reshape(&mut self, part: usize, corners: &[Corner]) {
+        if let Some(part) = self.figure.get(part).filter(|part| part.count as usize == corners.len()) {
+            self.state.queue.write_buffer(&part.corners, 0, bytes(corners));
+            self.drawn = None;
+        }
+    }
+
+    pub fn show(&mut self, part: usize, shown: bool) {
+        if let Some(part) = self.figure.get_mut(part) {
+            part.hidden = !shown;
+            self.drawn = None;
+        }
+    }
+
+    /// `plain` is a white picture for parts that have none.
+    fn batch(&self, part: &Part, plain: Option<&wgpu::BindGroup>) -> Batch {
+        let corners = self.state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("avatar"),
+            contents: bytes(part.corners()),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let picture = match (&part.picture, plain) {
+            (Some(p), _) => self.upload(p.width(), p.height(), p.as_raw()),
+            (None, Some(plain)) => plain.clone(),
+            (None, None) => self.upload(1, 1, &[255; 4]),
+        };
+        Batch { corners, count: part.count(), picture, hidden: false }
     }
 
     fn upload(&self, width: u32, height: u32, rgba: &[u8]) -> wgpu::BindGroup {
@@ -299,7 +325,8 @@ impl AvatarGpu {
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let color = texture(SAMPLES, COLOR, attach);
         let depth = texture(SAMPLES, DEPTH, attach);
-        let picture = texture(1, COLOR, attach | wgpu::TextureUsages::TEXTURE_BINDING);
+        let read = if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
+        let picture = texture(1, COLOR, attach | read | wgpu::TextureUsages::TEXTURE_BINDING);
         let mut egui = self.state.renderer.write();
         let id = match self.target.take() {
             Some(old) => {
@@ -316,7 +343,7 @@ impl AvatarGpu {
     fn draw(&self, view: View) {
         let Some(target) = &self.target else { return };
         let (w, h) = (view.size[0] as f32, view.size[1] as f32);
-        let reach = h * 0.49 * view.zoom;
+        let reach = reach(h, view.zoom);
         let camera: [f32; 12] = [
             view.yaw.cos(),
             view.yaw.sin(),
@@ -324,7 +351,7 @@ impl AvatarGpu {
             view.pitch.sin(),
             reach / (w / 2.0),
             reach / (h / 2.0),
-            -0.04,
+            SHIFT,
             CAMERA_DISTANCE,
             0.0,
             0.0,
@@ -363,7 +390,7 @@ impl AvatarGpu {
             // Everything you can't see through first, then glass, lace and soft edges over it.
             for pipeline in [&self.solid, &self.soft] {
                 pass.set_pipeline(pipeline);
-                for part in &self.figure {
+                for part in self.figure.iter().filter(|part| !part.hidden) {
                     pass.set_bind_group(1, &part.picture, &[]);
                     pass.set_vertex_buffer(0, part.corners.slice(..));
                     pass.draw(0..part.count, 0..1);
@@ -384,6 +411,22 @@ impl Drop for AvatarGpu {
 
 /// How far the camera stands from the avatar, in avatar half-heights.
 const CAMERA_DISTANCE: f32 = 4.8;
+/// How far up the avatar is moved on the card, in halves of its height.
+const SHIFT: f32 = -0.04;
+
+/// How much of the picture half the avatar takes up, when the picture is this high.
+pub fn reach(height: f32, zoom: f32) -> f32 {
+    height * 0.465 * zoom
+}
+
+/// Where a point of the avatar is in a picture of this height, from its middle. The same as in the
+/// shader below.
+pub fn seen([yaw, pitch, zoom]: [f32; 3], height: f32, p: [f32; 3]) -> [f32; 2] {
+    let (x, z) = (p[0] * yaw.cos() + p[2] * yaw.sin(), p[2] * yaw.cos() - p[0] * yaw.sin());
+    let (y, z) = (p[1] * pitch.cos() - z * pitch.sin(), p[1] * pitch.sin() + z * pitch.cos());
+    let size = reach(height, zoom) * CAMERA_DISTANCE / (CAMERA_DISTANCE + z);
+    [-x * size, -y * size - SHIFT * height * 0.5]
+}
 
 /// Half-size copies down to one pixel, so that fine patterns don't flicker while turning.
 fn mip_levels(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
@@ -479,13 +522,12 @@ fn soft(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
 ";
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    /// Runs the real pipelines and shader, on Windows' software renderer so any PC can do it.
-    #[test]
+    /// The real pipelines and shader, on Windows' software renderer so any PC can do it.
     #[cfg(windows)]
-    fn the_graphics_driver_accepts_everything() {
+    pub fn software() -> RenderState {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -495,7 +537,7 @@ mod tests {
         let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap().unwrap();
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let renderer = eframe::egui_wgpu::Renderer::new(&device, format, Default::default());
-        let state = RenderState {
+        RenderState {
             adapter,
             available_adapters: Vec::new(),
             instance,
@@ -503,7 +545,42 @@ mod tests {
             queue,
             target_format: format,
             renderer: std::sync::Arc::new(eframe::egui::mutex::RwLock::new(renderer)),
-        };
+        }
+    }
+
+    impl AvatarGpu {
+        /// What the last picture looks like, row by row. Its width has to be a multiple of 64.
+        pub fn pixels(&self) -> Vec<[u8; 4]> {
+            let target = self.target.as_ref().unwrap();
+            let [width, height] = target.size;
+            let (device, queue) = (&self.state.device, &self.state.queue);
+            let out = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(width * height * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                target.picture.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &out,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            queue.submit([encoder.finish()]);
+            out.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let view = out.slice(..).get_mapped_range().unwrap();
+            view.as_chunks::<4>().0.to_vec()
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_graphics_driver_accepts_everything() {
+        let state = software();
         let mut gpu = AvatarGpu::new(&state).expect("pipelines");
         let scope = state.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let colors = crate::types::BodyColors([[200, 90, 60]; 6]);

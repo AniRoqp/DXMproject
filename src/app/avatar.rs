@@ -24,13 +24,17 @@ impl DxmApp {
     // The look
 
     pub(super) fn load_missing_avatar(&mut self) {
-        if self.wardrobe.look.is_none() {
-            self.load_avatar();
-        }
+        self.load_missing_look();
         if self.stage.is_empty() && !self.asked.running(Ask::Figure, Instant::now()) {
             self.load_avatar_3d();
         }
         self.load_missing_items();
+    }
+
+    pub(super) fn load_missing_look(&mut self) {
+        if self.wardrobe.look.is_none() && !self.asked.running(Ask::Look, Instant::now()) {
+            self.load_avatar();
+        }
     }
 
     pub fn load_avatar(&mut self) {
@@ -56,13 +60,15 @@ impl DxmApp {
                 return;
             }
         }
-        if !self.shop.tried.is_empty() {
-            self.draw_tried();
+        self.shop.changed = Some(Instant::now());
+        if self.shop.wanted {
+            self.show_tried();
         }
     }
 
     pub(super) fn refresh_avatar(&mut self) {
         self.say("Reading your avatar again...");
+        avatar_3d::forget_lost_kits();
         self.load_avatar();
         if let Some(cookie) = self.cookie.clone().filter(|_| !DEMO) {
             self.ask_quietly(move || {
@@ -98,11 +104,12 @@ impl DxmApp {
         let (cookie, shown) = (self.cookie.clone(), self.stage.url().map(str::to_owned));
         // Roblox's own picture of the avatar lacks what is worn beyond its limits.
         let beyond = self.wardrobe.look.clone().filter(|look| !wardrobe::only_here(look).is_empty());
+        let worn = self.wardrobe.on_roblox().cloned();
         self.ask(
             Ask::Figure,
             move || match (&beyond, &cookie) {
                 (Some(look), Some(cookie)) => avatar_3d::load_look(look, cookie),
-                _ => avatar_3d::load_avatar_3d_data(me, cookie.as_deref(), shown.as_deref()),
+                _ => avatar_3d::load_avatar_3d_data(me, cookie.as_deref(), worn.as_ref(), shown.as_deref()),
             },
             move |figure| Msg::Figure { of: me, figure },
         );
@@ -118,6 +125,31 @@ impl DxmApp {
         if std::mem::take(&mut self.stage.outdated) {
             self.load_avatar_3d();
         }
+    }
+
+    /// Shows the look of this moment on the avatar, as far as that is possible without Roblox.
+    pub fn show_look(&mut self) {
+        if let Some(look) = &self.wardrobe.look {
+            let missing = self.stage.wear(look);
+            self.fetch_kits(missing);
+        }
+    }
+
+    /// Gets what is needed to move these accessories here. Whatever can't be asked for now comes up
+    /// again when the ones under way are there.
+    pub(super) fn fetch_kits(&mut self, ids: Vec<u64>) {
+        if ids.is_empty() || DEMO || self.asked.running(Ask::Kits, Instant::now()) {
+            return;
+        }
+        let (cookie, ctx) = (self.cookie.clone(), self.ctx.clone());
+        self.ask(
+            Ask::Kits,
+            move || {
+                avatar_3d::fetch_kits(&ids, cookie.as_deref(), || ctx.request_repaint());
+                Ok(())
+            },
+            |_| Msg::Kits,
+        );
     }
 
     fn load_flat_pictures(&mut self) {
@@ -216,7 +248,9 @@ impl DxmApp {
             // Something changed that Roblox doesn't keep, but the user sees it.
             Ok(None) if busy && !self.wardrobe.busy() => {
                 self.home_unsaved = true;
-                self.load_avatar_3d();
+                if self.wardrobe.look.as_ref().is_none_or(|look| self.stage.lacks(look)) {
+                    self.load_avatar_3d();
+                }
             }
             Ok(None) => {}
             Err(wait) => self.ctx.request_repaint_after(wait),
@@ -227,7 +261,10 @@ impl DxmApp {
         if self.wardrobe.saved(sent, answer) {
             // Roblox may still have refused some of it.
             self.say(self.wardrobe.problem.clone().unwrap_or_else(|| "Avatar saved.".to_owned()));
-            self.load_avatar_3d();
+            // What was only moved is on screen already, and Roblox would draw the very same.
+            if self.wardrobe.look.as_ref().is_none_or(|look| self.stage.lacks(look)) {
+                self.load_avatar_3d();
+            }
             self.load_flat_pictures();
         } else if let Some(problem) = self.wardrobe.problem.clone() {
             self.say(problem);

@@ -6,18 +6,14 @@
 
 use std::ops::RangeInclusive;
 
-use eframe::egui::{self, vec2, Align, Align2, Color32, DragValue, Layout, Margin, RichText, Sense, Slider};
+use eframe::egui::{self, vec2, Align2, Color32, DragValue, Margin, Sense, Slider};
 
-use super::back_to_normal;
+use crate::avatar_3d::{Fitting, Tool, AXES};
 use crate::theme::{bold, pal};
 use crate::types::Wearable;
 use crate::ui::icons::Icon;
 use crate::ui::widgets::*;
 use crate::wardrobe::Fit;
-
-/// In the colours Studio gives them.
-const AXES: [(&str, Color32); 3] =
-    [("X", Color32::from_rgb(255, 92, 92)), ("Y", Color32::from_rgb(72, 205, 110)), ("Z", Color32::from_rgb(84, 156, 255))];
 
 /// How a number is written, and what it counts for.
 #[derive(Clone, Copy)]
@@ -68,8 +64,6 @@ pub(super) enum Lead {
     Name(&'static str),
     /// The number of the axis, and the two ways along it: the lower end first.
     Axis(usize, &'static str),
-    /// All three of them at once.
-    Axes(&'static str),
 }
 
 /// A slider with its name in front and its number behind, which can be typed over. Returns whether
@@ -82,7 +76,7 @@ pub(super) fn slider(ui: &mut egui::Ui, lead: Lead, value: &mut f32, range: Rang
         let p = pal(ui);
         let (at, label) = ui.allocate_exact_size(vec2(LEAD, HEIGHT), Sense::hover());
         let (name, left) = match lead {
-            Lead::Name(name) | Lead::Axes(name) => (name.to_owned(), 0.0),
+            Lead::Name(name) => (name.to_owned(), 0.0),
             Lead::Axis(axis, ways) => {
                 let (letter, color) = AXES[axis];
                 // Light letters are hard to read on white.
@@ -130,6 +124,7 @@ pub(super) fn slider(ui: &mut egui::Ui, lead: Lead, value: &mut f32, range: Rang
 
 /// One kind of change with its three axes.
 struct Group {
+    tool: Tool,
     title: &'static str,
     unit: Unit,
     ways: [&'static str; 3],
@@ -137,31 +132,13 @@ struct Group {
 
 // Measured in Studio: a positive number moves an item to the avatar's right, up and back, tips it
 // backwards, and turns and leans it to the avatar's left.
-const POSITION: Group = Group { title: "Position", unit: Unit::STUDS, ways: ["left, right", "down, up", "front, back"] };
-const ROTATION: Group = Group { title: "Rotation", unit: Unit::DEGREES, ways: ["tip front, back", "turn right, left", "lean right, left"] };
-const SCALE: Group = Group { title: "Size", unit: Unit::PERCENT, ways: ["width", "height", "depth"] };
+const GROUPS: [Group; 3] = [
+    Group { tool: Tool::Move, title: "Move", unit: Unit::STUDS, ways: ["left, right", "down, up", "front, back"] },
+    Group { tool: Tool::Turn, title: "Rotate", unit: Unit::DEGREES, ways: ["tip front, back", "turn right, left", "lean right, left"] },
+    Group { tool: Tool::Size, title: "Scale", unit: Unit::PERCENT, ways: ["width", "height", "depth"] },
+];
 
 impl Group {
-    /// The title, with a button behind it that undoes the whole group.
-    fn head(&self, ui: &mut egui::Ui, values: &mut [f32; 3], usual: f32, more: impl FnOnce(&mut egui::Ui)) -> bool {
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new(self.title).font(bold(13.5)));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let moved = *values != [usual; 3];
-                let tip = format!("Put the {} back", self.title.to_lowercase());
-                let undone = ui.add_enabled_ui(moved, |ui| icon_button(ui, Icon::Undo, 26.0, &tip)).inner.clicked();
-                more(ui);
-                if undone {
-                    *values = [usual; 3];
-                }
-                undone
-            })
-            .inner
-        })
-        .inner
-    }
-
     fn rows(&self, ui: &mut egui::Ui, values: &mut [f32; 3], ends: [[f32; 2]; 3]) -> bool {
         let mut moved = false;
         for (axis, [low, high]) in ends.into_iter().enumerate() {
@@ -171,55 +148,67 @@ impl Group {
     }
 }
 
-/// Everything about one accessory that can be changed. Returns the new fit, if it was.
-pub(super) fn adjuster(ui: &mut egui::Ui, item: &Wearable) -> Option<Fit> {
+/// Everything about one accessory that can be changed, one tool at a time like in Roblox's own
+/// editor. Returns the new fit, if it was changed.
+pub fn adjuster(ui: &mut egui::Ui, item: &Wearable, fitting: &mut Fitting) -> Option<Fit> {
     let now = Fit::of(item);
     let mut fit = now;
-    let mut moved = false;
-    let even = now.scale.iter().all(|s| *s == now.scale[0]);
-    // Lasts as long as the program runs. A size that isn't even needs all three sliders anyway.
-    let choice = egui::Id::unique(("size by axis", item.id));
-    let mut by_axis = !even || ui.data(|d| d.get_temp(choice)).unwrap_or(false);
-
-    let frame = egui::Frame::new().inner_margin(Margin { left: 14, right: 8, top: 0, bottom: 12 });
+    let frame = egui::Frame::new().inner_margin(Margin { left: 14, right: 8, top: 8, bottom: 12 });
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        moved |= POSITION.head(ui, &mut fit.position, 0.0, |_| {});
-        moved |= POSITION.rows(ui, &mut fit.position, [[-Fit::MOVE, Fit::MOVE]; 3]);
-
-        moved |= ROTATION.head(ui, &mut fit.rotation, 0.0, |_| {});
-        moved |= ROTATION.rows(ui, &mut fit.rotation, Fit::turn(item.kind.id).map(|most| [-most, most]));
-
-        moved |= SCALE.head(ui, &mut fit.scale, 1.0, |ui| {
-            let word = if by_axis { "Keep its shape" } else { "Each axis by itself" };
-            if pill(ui, None, word, Fill::Plain, 26.0).clicked() {
-                by_axis = !by_axis;
-            }
-        });
-        if by_axis {
-            moved |= SCALE.rows(ui, &mut fit.scale, [Fit::SCALE; 3]);
+        let chosen = GROUPS.iter().position(|group| group.tool == fitting.tool).unwrap_or(0);
+        if let Some(i) = segmented(ui, &GROUPS.each_ref().map(|group| group.title), chosen) {
+            fitting.tool = GROUPS[i].tool;
         }
+        ui.add_space(6.0);
+        let group = &GROUPS[chosen];
         let [low, high] = Fit::SCALE;
-        if !by_axis {
-            let mut size = fit.scale.iter().sum::<f32>() / 3.0;
-            // Also when the shape was just asked for and the axes still differ.
-            if slider(ui, Lead::Axes("All axes"), &mut size, low..=high, Unit::PERCENT) || fit.scale != [fit.scale[0]; 3] {
-                fit.scale = [size; 3];
-                moved = true;
+        // Three rows in every case, so that nothing below them moves when the tool is changed.
+        match group.tool {
+            Tool::Move => drop(group.rows(ui, &mut fit.position, [[-Fit::MOVE, Fit::MOVE]; 3])),
+            Tool::Turn => drop(group.rows(ui, &mut fit.rotation, Fit::turn(item.kind.id).map(|most| [-most, most]))),
+            Tool::Size => {
+                let before = fit.scale;
+                group.rows(ui, &mut fit.scale, [[low, high]; 3]);
+                if let Some(axis) = (0..3).find(|axis| fit.scale[*axis] != before[*axis])
+                    && fitting.even
+                    && before == [before[0]; 3]
+                {
+                    fit.scale = [fit.scale[axis]; 3];
+                }
             }
         }
-        ui.data_mut(|d| d.insert_temp(choice, by_axis));
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if back_to_normal(ui, now != Fit::default()) {
-                fit = Fit::default();
-                moved = true;
+        ui.add_space(4.0);
+        let limits = match (group.tool, Fit::turn(item.kind.id)) {
+            (Tool::Move, _) => format!("Roblox allows {} studs each way.", Fit::MOVE),
+            (Tool::Turn, [x, y, _]) if x != y => format!("Roblox allows {y}° each way, and {x}° for X."),
+            (Tool::Turn, [x, ..]) => format!("Roblox allows {x}° each way."),
+            (Tool::Size, _) => format!("Roblox allows {} to {}.", percent(low), percent(high)),
+        };
+        if group.tool == Tool::Size {
+            hint(ui, limits);
+            let was = fitting.even;
+            toggle(ui, &mut fitting.even, "Keep its shape");
+            if fitting.even && !was {
+                // It counts from now on, also for what has been stretched already.
+                fit.scale = [((fit.scale.iter().sum::<f32>() / 3.0) * 100.0).round() / 100.0; 3];
             }
-            hint(ui, format!("Left and right are the avatar's own. Roblox allows {} studs and {} to {}.", Fit::MOVE, percent(low), percent(high)));
+        } else {
+            hint(ui, format!("Left and right are the avatar's own. {limits}"));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if pill(ui, Some(Icon::Check), "Apply", Fill::Primary, 34.0).on_hover_text("Done with this one").clicked() {
+                fitting.item = None;
+            }
+            let moved = now != Fit::default();
+            let reset = ui.add_enabled_ui(moved, |ui| pill(ui, Some(Icon::Undo), "Reset", Fill::Glass, 34.0)).inner;
+            if reset.on_hover_text("Back to where its maker put it").clicked() {
+                fit = Fit::default();
+            }
         });
     });
-    (moved && fit != now).then_some(fit)
+    (fit != now).then_some(fit)
 }
 
 fn percent(value: f32) -> String {
@@ -277,7 +266,10 @@ mod tests {
         ];
         for fit in fits {
             fit.put_on(&mut cape);
-            frames(vec2(700.0, 900.0), |ui| assert_eq!(adjuster(ui, &cape), None));
+            for tool in [Tool::Move, Tool::Turn, Tool::Size] {
+                let mut fitting = Fitting { item: Some(2), tool, even: false };
+                frames(vec2(700.0, 900.0), |ui| assert_eq!(adjuster(ui, &cape, &mut fitting), None));
+            }
         }
     }
 
@@ -319,7 +311,7 @@ mod tests {
         let mut hat = item(2, 8);
         Fit { scale: [1.1, 0.9, 1.0], ..Fit::default() }.put_on(&mut hat);
         frames(vec2(368.0, 900.0), |ui| {
-            adjuster(ui, &hat);
+            adjuster(ui, &hat, &mut Fitting::default());
             assert!(ui.min_size().x <= 368.1, "{}", ui.min_size());
         });
     }

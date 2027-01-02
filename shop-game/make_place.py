@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2027 AniRoqp
 # SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
-"""Puts the two scripts into a place file that Roblox Studio can open and publish.
+"""Puts the scripts into a place file that Roblox Studio can open and publish.
 
     python shop-game/make_place.py "DXMproject Shop.rbxlx"
 """
@@ -37,6 +37,7 @@ place = "".join([
     item("Lighting", "Lighting", TimeOfDay="00:00:00"),
     # Only the screen matters. Without characters the shop is there sooner.
     item("Players", "Players", CharacterAutoLoads=False),
+    item("ReplicatedStorage", "ReplicatedStorage", script("ModuleScript", "Wares", "wares.luau")),
     item("ServerScriptService", "ServerScriptService", script("Script", "Shop", "server.luau")),
     item("StarterPlayer", "StarterPlayer", item("StarterPlayerScripts", "StarterPlayerScripts", script("LocalScript", "ShopScreen", "client.luau"))),
 ])

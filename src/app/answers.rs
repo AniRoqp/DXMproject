@@ -50,6 +50,7 @@ fn answer_to(msg: &Msg) -> Option<(Ask, Option<&str>)> {
 
         Look(answer) => (Ask::Look, failed(answer)),
         Figure { figure, .. } => (Ask::Figure, failed(figure)),
+        Kits => (Ask::Kits, None),
         Items { tab, items, .. } => (Ask::Items(*tab), failed(items)),
         Outfits { outfits, .. } => (Ask::Outfits, failed(outfits)),
         Item(found) => (Ask::Item, failed(found)),
@@ -63,7 +64,13 @@ fn answer_to(msg: &Msg) -> Option<(Ask, Option<&str>)> {
             Answer::Pictures(more, r) => (if *more { Ask::MoreShop } else { Ask::Shop }, failed(r)),
             Answer::Similar(_, r) => (Ask::ShopItem, failed(r)),
             Answer::Figure(r) => (Ask::Fitting, failed(r)),
-            Answer::Found(..) | Answer::Item(_) | Answer::Flat(_) => return None,
+            Answer::Recommended(r) => (Ask::Recommended, failed(r)),
+            Answer::Styles(more, r) => (if *more { Ask::MoreStyles } else { Ask::Styles }, failed(r)),
+            Answer::StyleInside(_, r) => (Ask::StyleInside, failed(r)),
+            Answer::Suggestions(r) => (Ask::Suggestions, failed(r)),
+            Answer::Checked(r) => (Ask::Checkout, failed(r)),
+            Answer::Favorited(key, _, r) => (Ask::Mark(*key), failed(r)),
+            Answer::Found(..) | Answer::Item(_) | Answer::Flat(_) | Answer::StyleList(_) => return None,
         },
 
         Launched(r) => (Ask::Launch, failed(r)),
@@ -154,6 +161,12 @@ impl DxmApp {
             Look(answer) => self.take_in_look(answer),
             FlatPictures(addresses) => self.take_in_flat_pictures(addresses),
             Figure { of, figure } => self.take_in_figure(of, figure),
+            Kits => {
+                [&mut self.stage, &mut self.shop.stage].into_iter().for_each(|stage| stage.look_again());
+                if let Some(pause) = crate::avatar_3d::next_try() {
+                    self.ctx.request_repaint_after(pause);
+                }
+            }
             Items { tab, piece, items } => items.into_iter().for_each(|items| self.take_in_items(tab, piece, items)),
             Outfits { piece, outfits } => outfits.into_iter().for_each(|outfits| self.take_in_outfits(piece, outfits)),
             Item(found) => self.item_found(found),

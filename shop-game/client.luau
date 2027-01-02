@@ -9,6 +9,8 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
 
+local Wares = require(ReplicatedStorage:WaitForChild("Wares") :: ModuleScript)
+
 local player = Players.LocalPlayer
 local buy = ReplicatedStorage:WaitForChild("Buy") :: RemoteEvent
 local done = ReplicatedStorage:WaitForChild("Done") :: RemoteEvent
@@ -99,6 +101,14 @@ words(page, "Everything is sold by Roblox at its usual price. DXMproject gets a 
 	Size = UDim2.new(1, 0, 0, 18),
 })
 
+-- Comes up when the player came for more than one thing.
+local all = button(page, "", {
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.fromScale(1, 0),
+	Size = UDim2.fromOffset(200, 34),
+	Visible = false,
+})
+
 local field = make("TextBox", page, {
 	BackgroundColor3 = CARD,
 	ClearTextOnFocus = false,
@@ -142,7 +152,7 @@ local note = words(page, "", 16, MUTED, {
 -- ---- What is sold ----
 
 local function key(item: Item): string
-	return (if item.ItemType == "Bundle" then "b" else "a") .. item.Id
+	return Wares.name({ Id = item.Id, Bundle = item.ItemType == "Bundle" })
 end
 
 local function picture(item: Item): string
@@ -183,6 +193,25 @@ local function card(item: Item, order: number)
 	end)
 end
 
+-- What the player came for.
+local offered: { Item } = {}
+
+local function offer_all()
+	local left, sum = {}, 0
+	for _, item in offered do
+		if not bought[key(item)] then
+			table.insert(left, { Id = item.Id, Bundle = item.ItemType == "Bundle" })
+			sum += item.Price or 0
+		end
+	end
+	all.Visible = #left > 1
+	all.Text = `Buy all {#left}  {ROBUX} {sum}`
+	return left
+end
+all.Activated:Connect(function()
+	buy:FireServer(Wares.names(offer_all()))
+end)
+
 done.OnClientEvent:Connect(function(what: string, yes: boolean)
 	local offer = buttons[what]
 	if yes then
@@ -191,6 +220,7 @@ done.OnClientEvent:Connect(function(what: string, yes: boolean)
 			offer.Text = "You have it"
 			offer.BackgroundColor3 = GREEN
 		end
+		offer_all()
 	end
 end)
 
@@ -203,7 +233,7 @@ local function sold(item: any): boolean
 	return item.Id ~= nil and type(item.Price) == "number" and item.Price > 0
 end
 
-local function show(text: string, first: Item?)
+local function show(text: string, first: { Item })
 	search += 1
 	local mine = search
 	for _, child in list:GetChildren() do
@@ -213,10 +243,12 @@ local function show(text: string, first: Item?)
 	end
 	table.clear(buttons)
 	list.CanvasPosition = Vector2.zero
-	note.Text = if first then "" else "Loading..."
+	note.Text = if #first > 0 then "" else "Loading..."
 	local count = 0
-	if first then
-		card(first, -1)
+	local shown: { [string]: boolean } = {}
+	for i, item in first do
+		shown[key(item)] = true
+		card(item, i - 1000)
 	end
 
 	local params = CatalogSearchParams.new()
@@ -228,7 +260,7 @@ local function show(text: string, first: Item?)
 	end)
 	while ok and search == mine do
 		for _, item in pages:GetCurrentPage() do
-			if sold(item) and not (first and item.Id == first.Id and item.ItemType == first.ItemType) then
+			if sold(item) and not shown[key(item)] then
 				count += 1
 				card(item, count)
 			end
@@ -245,30 +277,44 @@ local function show(text: string, first: Item?)
 			pages:AdvanceToNextPageAsync()
 		end)
 	end
-	if search == mine and count == 0 and not first then
+	if search == mine and count == 0 and #first == 0 then
 		note.Text = if ok then "Nothing found. Try other words." else "Roblox did not answer. Search again in a moment."
 	end
 end
 
 field.FocusLost:Connect(function(enter: boolean)
 	if enter then
-		show(field.Text, nil)
+		show(field.Text, {})
 	end
 end)
 
 -- ---- What the player came for ----
 
-local function details(what: string): Item
-	local id = tonumber(string.sub(what, 2)) :: number
-	local bundle = string.sub(what, 1, 1) == "b"
-	local kind = if bundle then Enum.AvatarItemType.Bundle else Enum.AvatarItemType.Asset
-	local ok, item = pcall(function()
-		return AvatarEditorService:GetItemDetailsAsync(id, kind)
-	end)
-	if ok and item and item.Name then
-		return item
+local function details(wares: { Wares.Ware }): { Item }
+	local known: { [string]: Item } = {}
+	for _, bundle in { false, true } do
+		local ids = {}
+		for _, ware in wares do
+			if ware.Bundle == bundle then
+				table.insert(ids, ware.Id)
+			end
+		end
+		if #ids > 0 then
+			local kind = if bundle then Enum.AvatarItemType.Bundle else Enum.AvatarItemType.Asset
+			local ok, found = pcall(function()
+				return AvatarEditorService:GetBatchItemDetailsAsync(ids, kind)
+			end)
+			for _, item in if ok then found else {} do
+				known[Wares.name({ Id = item.Id, Bundle = bundle })] = item
+			end
+		end
 	end
-	return { Id = id, ItemType = if bundle then "Bundle" else "Asset", Name = "The item you chose" }
+	local items = {}
+	for i, ware in wares do
+		local kind = if ware.Bundle then "Bundle" else "Asset"
+		items[i] = known[Wares.name(ware)] or { Id = ware.Id, ItemType = kind, Name = "What you chose" }
+	end
+	return items
 end
 
 if not game:IsLoaded() then
@@ -276,10 +322,12 @@ if not game:IsLoaded() then
 end
 local offer = player:GetAttribute("Offer")
 if type(offer) == "string" then
-	task.spawn(show, "", details(offer))
+	offered = details(Wares.read(offer))
+	offer_all()
+	task.spawn(show, "", offered)
 	-- Roblox's own windows come up a moment after the game. Until then it drops what should open one.
 	task.wait(2)
 	buy:FireServer(offer)
 else
-	show("", nil)
+	show("", {})
 end

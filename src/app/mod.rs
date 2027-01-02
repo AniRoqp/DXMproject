@@ -47,7 +47,7 @@ use eframe::egui;
 
 use crate::api::RobloxBuild;
 use crate::auth::{Announced, SavedAccount};
-use crate::avatar_3d::Stage;
+use crate::avatar_3d::{Fitting, Stage};
 use crate::discord_rpc;
 use crate::fastflags::FastFlagsConfig;
 use crate::images::RemoteImages;
@@ -201,7 +201,7 @@ state! {
         pub avatar_hex: String = String::new(),
         pub avatar_item_id: String = String::new(),
         pub avatar_item_loading: bool = false,
-        pub avatar_fitting: Option<u64> = None,
+        pub avatar_fitting: Fitting = Fitting::default(),
         pub avatar_renaming: Option<(u64, String)> = None,
         pub avatar_items: HashMap<AvatarTab, Batch<Wearable>> = HashMap::new(),
         /// The open tab, if it is loading. So is the error one about the open tab.
@@ -372,7 +372,12 @@ impl DxmApp {
         self.shop.loading = on(Ask::Shop);
         self.shop.loading_more = on(Ask::MoreShop);
         self.shop.error = error(Ask::Shop).or_else(|| error(Ask::MoreShop));
-        self.shop.stage.loading = on(Ask::Fitting) || (!self.shop.tried.is_empty() && on(Ask::Look));
+        self.shop.stage.loading = on(Ask::Fitting) || (self.shop.stage.is_empty() && on(Ask::Look));
+        self.shop.styles_loading = on(Ask::Styles) || on(Ask::MoreStyles);
+        self.shop.styles_error = error(Ask::Styles).or_else(|| error(Ask::MoreStyles)).or_else(|| error(Ask::StyleInside));
+        self.shop.recommended_loading = on(Ask::Recommended);
+        self.shop.opening = on(Ask::StyleInside);
+        self.shop.checking = on(Ask::Checkout);
 
         self.shelf.loading = on(Ask::Packs);
         self.shelf.reading_stores = on(Ask::Stores);
@@ -411,7 +416,7 @@ impl DxmApp {
 #[cfg(test)]
 impl DxmApp {
     /// A signed-in program without a window, whose workers never do anything.
-    fn for_tests() -> Self {
+    pub(crate) fn for_tests() -> Self {
         let mut app = Self::assemble(start::Parts::for_tests());
         app.me = Some(Me {
             player: Player { id: 1, names: Names::new("builder", "Builder"), ..Player::default() },

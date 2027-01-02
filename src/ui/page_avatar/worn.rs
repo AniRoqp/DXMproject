@@ -66,10 +66,10 @@ impl DxmApp {
                 ui.add_space(4.0);
             }
             for item in accessories {
-                let open = self.avatar_fitting == Some(item.id) && wardrobe::is_adjustable(item.kind.id);
+                let open = self.avatar_fitting.item == Some(item.id) && wardrobe::is_adjustable(item.kind.id);
                 row(ui, item, mine(item), None, open, &mut change);
                 if open {
-                    if let Some(fit) = adjuster(ui, item) {
+                    if let Some(fit) = adjuster(ui, item, &mut self.avatar_fitting) {
                         change = Some(Change::Fit(item.id, fit));
                     }
                     ui.add_space(6.0);
@@ -97,14 +97,8 @@ impl DxmApp {
             Some(Change::Move(id, outwards)) => {
                 self.dress(click_step(ui), |look| wardrobe::move_layer(look, id, outwards));
             }
-            Some(Change::ShowSliders(id)) => {
-                self.avatar_fitting = Some(id).filter(|id| self.avatar_fitting != Some(*id));
-            }
-            Some(Change::Fit(id, fit)) => self.dress(id, |look| {
-                if let Some(item) = look.worn.iter_mut().find(|a| a.id == id) {
-                    fit.put_on(item);
-                }
-            }),
+            Some(Change::ShowSliders(id)) => self.avatar_fitting.switch(id),
+            Some(Change::Fit(id, fit)) => self.dress(id, |look| wardrobe::fit(look, id, fit)),
         }
     }
 

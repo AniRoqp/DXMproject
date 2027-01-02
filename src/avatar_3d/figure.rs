@@ -4,6 +4,8 @@
 //! A figure of boxes that stands in for the avatar when there is no account Roblox could draw.
 //! It shows that body colours, layers and accessories react, and nothing finer than that.
 
+use super::place::{by_degrees, minus, plus, times, turned};
+use super::worn::Rack;
 use super::{triangle, Corner, Figure, Frame, Loaded, Part};
 use crate::types::{AvatarLook, Rgb};
 use crate::wardrobe::{is_accessory, layers, Fit};
@@ -49,24 +51,17 @@ pub fn demo_figure(look: &AvatarLook) -> Loaded {
         plate.map(move |corner| fitted(corner, [0.0, low + 0.1, 0.0], fit))
     });
     let boxes = body.chain(face).chain(clothes);
-    let mut corners: Vec<Corner> = boxes.flat_map(|(corners, color)| sides(corners, color)).chain(plates).collect();
-    ROOM.place(&mut corners);
-    let figure = Figure { parts: vec![Part::new(corners, None)], first_yaw: 0.35 };
+    let corners: Vec<Corner> = boxes.flat_map(|(corners, color)| sides(corners, color)).chain(plates).collect();
+    let figure = Figure::new(vec![Part::new(corners, None)], ROOM, 0.35, Rack::default());
     Loaded::New { user_id: None, figure, url: None }
 }
 
 /// Resizes and turns around `middle`, then moves, which is what Roblox does.
 fn fitted(c: Corner, middle: [f32; 3], fit: Fit) -> Corner {
-    let turned = |v: [f32; 3]| {
-        let [x, y, z] = fit.rotation.map(|degrees| degrees.to_radians().sin_cos());
-        let v = [v[0] * z.1 - v[1] * z.0, v[0] * z.0 + v[1] * z.1, v[2]];
-        let v = [v[0] * y.1 + v[2] * y.0, v[1], v[2] * y.1 - v[0] * y.0];
-        [v[0], v[1] * x.1 - v[2] * x.0, v[1] * x.0 + v[2] * x.1]
-    };
-    let arm = turned(std::array::from_fn(|k| (c.pos[k] - middle[k]) * fit.scale[k]));
-    let pos = std::array::from_fn(|k| middle[k] + arm[k] + fit.position[k]);
+    let turn = by_degrees(fit.rotation);
+    let arm = turned(&turn, times(minus(c.pos, middle), fit.scale));
     // The sides of a box keep their direction when it is resized.
-    Corner { pos, normal: turned(c.normal), ..c }
+    Corner { pos: plus(plus(middle, arm), fit.position), normal: turned(&turn, c.normal), ..c }
 }
 
 /// The twelve triangles of a box.

@@ -10,10 +10,12 @@ use eframe::egui::{
     Shape, Stroke, Ui, UiBuilder, Vec2,
 };
 
+use super::gizmo::{handles, Hold};
 use super::Stage;
 use crate::theme::{bold, pal, BLUE};
 use crate::ui::glass::card_shape;
 use crate::ui::widgets::{loader, pill, Fill};
+use crate::wardrobe::Fit;
 
 /// Radians for each point the mouse moves.
 const TURN: f32 = 0.015;
@@ -79,10 +81,10 @@ impl Ink {
 
 impl Stage {
     /// Draws the card, exactly `size` large. `flat` is the address of Roblox's own picture of the
-    /// avatar. True in the frame in which "Retry 3D" was clicked.
+    /// avatar, and `hold` the accessory that gets handles.
     ///
     /// Without the graphics card there is only the flat picture, and nothing to click.
-    pub fn draw(&mut self, ui: &mut Ui, size: Vec2, flat: Option<&str>) -> bool {
+    pub fn draw(&mut self, ui: &mut Ui, size: Vec2, flat: Option<&str>, hold: Option<Hold>) -> Told {
         // Not focusable: Tab is for the buttons.
         let (rect, card) = ui.allocate_exact_size(size, Sense::CLICK | Sense::DRAG);
         let solid = self.gpu.is_some() && !self.is_empty();
@@ -91,7 +93,7 @@ impl Stage {
             steer(&card, self);
         }
         if !ui.is_rect_visible(rect) {
-            return false;
+            return Told::default();
         }
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect));
         ui.shrink_clip_rect(rect);
@@ -104,18 +106,34 @@ impl Stage {
             let shadow = Color32::from_black_alpha(if dark { 80 } else { 35 });
             ui.painter().add(Shape::ellipse_filled(floor, vec2(rect.width() * 0.38, 14.0), shadow));
         }
+        let mut told = Told::default();
         if solid && !self.flat {
             let pixels = rect.size() * ui.pixels_per_point();
             if let Some(picture) = self.picture([pixels.x.round() as u32, pixels.y.round() as u32]) {
                 let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 ui.painter().image(picture, rect, whole, Color32::WHITE);
             }
+            if let Some(hold) = hold
+                && let Some((middle, ways)) = self.axes(hold.id, hold.fitting.tool)
+            {
+                told.fit = handles(ui, rect, &self.camera, hold, middle, ways);
+            }
         } else if let Some(url) = flat {
             let place = Rect::from_center_size(rect.center() - vec2(0.0, 6.0), rect.size() - vec2(16.0, 24.0));
             flat_picture(ui, url, place);
         }
-        self.gpu.is_some() && controls(ui, rect, self, if dark { &Ink::DARK } else { &Ink::LIGHT })
+        told.again = self.gpu.is_some() && controls(ui, rect, self, if dark { &Ink::DARK } else { &Ink::LIGHT });
+        told
     }
+}
+
+/// What the user did on the card.
+#[derive(Default)]
+pub struct Told {
+    /// "Retry 3D" was clicked.
+    pub again: bool,
+    /// The accessory was moved, turned or resized to this.
+    pub fit: Option<Fit>,
 }
 
 /// Lets the mouse turn and zoom the avatar.

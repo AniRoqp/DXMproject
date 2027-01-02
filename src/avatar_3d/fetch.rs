@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::read::read_files;
+use super::worn::Rack;
 use super::{Figure, Loaded, Part};
 use crate::api::{both, par_map, Call, SITE, WEB};
 use crate::types::AvatarLook;
@@ -25,22 +26,28 @@ const LARGEST_EDGE: u32 = 4096;
 const LOST: &str = "The 3D avatar did not arrive. Check your connection.";
 const UNREADABLE: &str = "Roblox sent a 3D avatar that could not be read.";
 
-/// Loads the avatar as Roblox draws it now. `shown` is the address of the drawing on screen, if
-/// only a newer one will do. Can take half a minute, so never call it from the window's thread.
-pub fn load_avatar_3d_data(user_id: u64, cookie: Option<&str>, shown: Option<&str>) -> Result<Loaded, String> {
+/// Loads the avatar as Roblox draws it now. `look` is what it should be wearing, if that is known,
+/// and `shown` the address of the drawing on screen, if only a newer one will do. Can take half a
+/// minute, so never call it from the window's thread.
+pub fn load_avatar_3d_data(
+    user_id: u64,
+    cookie: Option<&str>,
+    look: Option<&AvatarLook>,
+    shown: Option<&str>,
+) -> Result<Loaded, String> {
     let cookie = cookie.ok_or("Sign in to see your avatar in 3D.")?;
     let question = Call::get("thumbnails", format!("v1/users/avatar-3d?userId={user_id}")).cookie(Some(cookie));
     let Some(url) = wait_for_drawing(shown, || Ok(question.json()?), thread::sleep)? else {
         return Ok(Loaded::Same);
     };
-    get_figure(url, Some(user_id))
+    get_figure(url, Some(user_id), look)
 }
 
 /// Has Roblox draw a look nobody wears, and loads it like the avatar. Takes as long. When there is
 /// more on it than Roblox draws at once, it is drawn in portions. They stand in the same place, so
 /// together they are the whole avatar.
 pub fn load_look(look: &AvatarLook, cookie: &str) -> Result<Loaded, String> {
-    let drawn = par_map(&wardrobe::portions(look), 3, |part| get_figure(wait_for_look(part, cookie, "3d")?, None));
+    let drawn = par_map(&wardrobe::portions(look), 3, |part| get_figure(wait_for_look(part, cookie, "3d")?, None, Some(look)));
     let mut drawn = drawn.into_iter();
     let mut whole = drawn.next().ok_or(LOST)??;
     for part in drawn {
@@ -63,7 +70,7 @@ fn wait_for_look(look: &AvatarLook, cookie: &str, kind: &str) -> Result<String, 
     Ok(wait_for_drawing(None, || wardrobe::draw(cookie, look, kind), pause)?.ok_or(LOST)?)
 }
 
-fn get_figure(url: String, user_id: Option<u64>) -> Result<Loaded, String> {
+fn get_figure(url: String, user_id: Option<u64>, look: Option<&AvatarLook>) -> Result<Loaded, String> {
     // The cookie stays out of everything below: these are plain file servers.
     let sheet: Value = serde_json::from_slice(&fetch(&url).ok_or(LOST)?).map_err(|_| UNREADABLE)?;
     let shape = sheet["obj"].as_str().ok_or(UNREADABLE)?;
@@ -72,7 +79,10 @@ fn get_figure(url: String, user_id: Option<u64>) -> Result<Loaded, String> {
     let sketch = read_files(&sheet, &shape.ok_or(LOST)?, &materials.unwrap_or_default()).ok_or(UNREADABLE)?;
     let pictures = par_map(&sketch.parts, 8, |(name, _)| decode(&fetch(&address(name.as_deref()?))?));
     let parts = sketch.parts.into_iter().zip(pictures).map(|((_, corners), picture)| Part::new(corners, picture));
-    let figure = Figure { parts: parts.collect(), first_yaw: sketch.first_yaw };
+    let parts: Vec<Part> = parts.collect();
+    let corners: Vec<_> = parts.iter().map(Part::corners).collect();
+    let rack = Rack::new(sketch.handles, sketch.limbs, &corners, look);
+    let figure = Figure::new(parts, sketch.frame, sketch.first_yaw, rack);
     Ok(Loaded::New { user_id, figure, url: Some(url) })
 }
 
@@ -129,6 +139,32 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// A file from Roblox's store of everything people upload. The session only goes to roblox.com, which
+/// answers with the address of the file, and that is on a plain file server.
+pub(super) fn asset(id: u64, cookie: Option<&str>) -> Result<Vec<u8>, NoFile> {
+    let ask = || Call::get("assetdelivery", format!("v2/asset/?id={id}")).cookie(cookie).json();
+    let gone = |code: u16| (400..500).contains(&code) && code != 429;
+    let answer = ask().or_else(|e| {
+        if gone(e.code) {
+            return Err(e);
+        }
+        thread::sleep(Duration::from_millis(300));
+        ask()
+    });
+    let answer = answer.map_err(|e| if gone(e.code) { NoFile::Refused } else { NoFile::Lost })?;
+    let place = answer["locations"][0]["location"].as_str().filter(|url| url.starts_with("https://"));
+    fetch(place.ok_or(NoFile::Refused)?).ok_or(NoFile::Lost)
+}
+
+/// Why a file isn't there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum NoFile {
+    /// Roblox doesn't hand it out, and won't the next time.
+    Refused,
+    /// It was lost on the way.
+    Lost,
+}
+
 /// Some files are gzip-packed without a word about it in the answer.
 fn unpack(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.len() <= 2 || !bytes.starts_with(&[0x1f, 0x8b]) {
@@ -139,7 +175,7 @@ fn unpack(bytes: Vec<u8>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+pub(super) fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     (limits.max_image_width, limits.max_image_height) = (Some(LARGEST_EDGE), Some(LARGEST_EDGE));
@@ -230,7 +266,7 @@ mod tests {
 
     #[test]
     fn nobody_signed_in_means_no_question() {
-        assert!(load_avatar_3d_data(7, None, None).is_err());
+        assert!(load_avatar_3d_data(7, None, None, None).is_err());
     }
 
     #[test]

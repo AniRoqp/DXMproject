@@ -18,6 +18,8 @@ use crate::{api, avatar_3d, robux, servers, shop, studio, tray, updater, video_p
 pub enum Action {
     // Getting around
     Go(Page),
+    /// The mouse is on its tab, so it will most likely be opened.
+    Prepare(Page),
     /// The charts, with this row of the list open.
     GoChart(usize),
     Open(Game),
@@ -215,6 +217,8 @@ pub enum Msg {
     /// The whole body and the head. An empty one isn't ready yet.
     FlatPictures([String; 2]),
     Figure { of: u64, figure: Outcome<avatar_3d::Loaded> },
+    /// The files of some accessories are there, or lost.
+    Kits,
     Items { tab: AvatarTab, piece: Piece, items: Outcome<Batch<Wearable>> },
     Outfits { piece: Piece, outfits: Outcome<Batch<Outfit>> },
     /// The one the user typed the number of.

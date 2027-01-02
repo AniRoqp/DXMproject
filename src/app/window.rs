@@ -20,7 +20,7 @@ use crate::tray::Pick;
 use crate::types::*;
 use crate::ui::frame::{window_edges, window_frame};
 use crate::ui::glass::wall_fade;
-use crate::ui::shell::{BAR_H, PAGE_W};
+use crate::ui::shell::{BAR_H, PAGE_W, WIDE_PAGE_W};
 
 /// Space at the sides, above and below a page.
 const SIDE: f32 = 20.0;
@@ -118,7 +118,7 @@ impl DxmApp {
         let before = self.page_key();
         self.take_dropped_files(&ctx);
         self.close_link_window_with_escape(&ctx);
-        self.close_shop_window_with_escape(&ctx);
+        self.leave_shop_view_with_escape(&ctx);
         self.paint_app_background(&ctx);
         if !self.settings.native_frame {
             window_frame(ui);
@@ -126,7 +126,6 @@ impl DxmApp {
         if !self.boot_screen(ui) {
             let (mut acts, search) = self.draw_pages(ui);
             self.link_window(&ctx);
-            self.shop_window(&ctx, &mut acts);
             self.draw_toasts(&ctx, &mut acts);
             self.carry_out(acts, search);
             if self.page_key() != before {
@@ -153,10 +152,12 @@ impl DxmApp {
         }
         self.track_page(ui);
         let view = ui.available_rect_before_wrap();
-        egui::ScrollArea::vertical().id_salt(self.page_key()).auto_shrink(false).show(ui, |ui| {
+        // Whatever is open in the shop has a place of its own, and going back leads to where one was.
+        let (place, width) = if self.page == Page::Shop { (self.shop.view_key(), WIDE_PAGE_W) } else { (0, PAGE_W) };
+        egui::ScrollArea::vertical().id_salt((self.page_key(), place)).auto_shrink(false).show(ui, |ui| {
             ui.add_space(ABOVE);
             let full = ui.available_rect_before_wrap();
-            let side = ((full.width() - PAGE_W) * 0.5).max(SIDE);
+            let side = ((full.width() - width) * 0.5).max(SIDE);
             let column = Rect::from_min_max(pos2(full.left() + side, full.top()), pos2(full.right() - side, full.bottom()));
             ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
                 ui.set_width(column.width());

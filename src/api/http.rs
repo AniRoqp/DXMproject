@@ -216,6 +216,10 @@ impl<'a> Call<'a> {
         Self { method: "PATCH", ..self }
     }
 
+    pub fn delete(self) -> Self {
+        Self { method: "DELETE", body: None, ..self }
+    }
+
     fn request(&self, token: Option<&str>) -> ureq::Request {
         let mut r = WEB.request(self.method, &self.url);
         // ureq's own reading of the address decides who may see the cookie, as it connects by it.
