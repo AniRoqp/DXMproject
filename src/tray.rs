@@ -14,6 +14,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -480,20 +481,24 @@ fn run(wanted: Arc<Mutex<Wanted>>, tell: Box<dyn Fn(Pick)>) {
 
 /// The hidden windows of all copies running for this user.
 fn running_copies() -> Vec<HWND> {
-    let (class, title) = (wide_nul(WINDOW_CLASS), wide_nul(WINDOW_TITLE));
-    let (mut found, mut last) = (Vec::new(), null_mut());
-    // The order can change while looking, so the end might never come.
-    for _ in 0..64 {
-        let next = unsafe { FindWindowExW(null_mut(), last, class.as_ptr(), title.as_ptr()) };
-        if !next.is_null() && !found.contains(&next) {
-            found.push(next);
+    /// Keeps the windows with our class and title. Asking for them this way sends no message, so a
+    /// copy that hangs can't hold this one up.
+    unsafe extern "system" fn look_at(window: HWND, found: LPARAM) -> BOOL {
+        let mut text = [0u16; 64];
+        let class = unsafe { GetClassNameW(window, text.as_mut_ptr(), text.len() as i32) };
+        if String::from_utf16_lossy(&text[..class as usize]) == WINDOW_CLASS {
+            let title = unsafe { InternalGetWindowText(window, text.as_mut_ptr(), text.len() as i32) };
+            if String::from_utf16_lossy(&text[..title as usize]) == WINDOW_TITLE {
+                unsafe { (*(found as *mut Vec<HWND>)).push(window) };
+            }
         }
-        // Nothing comes after a window that closed in the meantime. Then it begins again at the top.
-        if next.is_null() && (last.is_null() || unsafe { IsWindow(last) } != 0) {
-            break;
-        }
-        last = next;
+        1
     }
+
+    // Windows makes the list in one go. Going from one window to the next would lose the way
+    // whenever one closes in the meantime.
+    let mut found = Vec::new();
+    unsafe { EnumWindows(Some(look_at), &raw mut found as LPARAM) };
     found
 }
 
@@ -601,6 +606,7 @@ pub fn sync_windows_startup_path_if_enabled(start_minimized: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::{Duration, Instant};
 
@@ -786,6 +792,30 @@ mod tests {
         tray.show_balloon("a", "b");
         assert_eq!(lock(&tray.wanted).look.icon, None);
         assert!(rx.recv().is_err(), "the thread is gone");
+    }
+
+    #[test]
+    fn copies_that_come_and_go_hide_nobody() {
+        let (tray, _rx, window) = hidden_tray();
+        let busy = AtomicBool::new(true);
+        let missed = thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while busy.load(Ordering::Relaxed) {
+                        hidden_tray().0.shutdown();
+                    }
+                });
+            }
+            let start = Instant::now();
+            let mut missed = 0;
+            while start.elapsed() < Duration::from_millis(1500) {
+                missed += u32::from(!running_copies().contains(&window));
+            }
+            busy.store(false, Ordering::Relaxed);
+            missed
+        });
+        assert_eq!(missed, 0);
+        tray.shutdown();
     }
 
     #[test]
